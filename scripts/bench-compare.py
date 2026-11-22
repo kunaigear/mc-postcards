@@ -154,6 +154,8 @@ def main():
     p.add_argument("--cores", type=int, default=2, help="CPU cores pinned to each side (default: 2)")
     p.add_argument("--heap", default="3G", help="maximum heap per server (default: 3G)")
     p.add_argument("--cpu-share", default="1", help="renderCpuShare during the renders (default: 1, no throttling)")
+    p.add_argument("--width", type=int, help="picture width (default: the build's default)")
+    p.add_argument("--height", type=int, help="picture height (default: the build's default)")
     p.add_argument("--tolerance", type=float, default=0.02, help="smallest slowdown that fails the comparison (default: 0.02)")
     p.add_argument("--pictures-may-differ", action="store_true", help="don't fail when the pictures differ")
     p.add_argument("--keep", action="store_true", help="keep the two worktrees afterwards")
@@ -210,6 +212,8 @@ def main():
                 cmd = ["taskset", "-c", ",".join(map(str, assign[side])), *gradle, "runBenchmark",
                        f"-PbenchCores={args.cores}", f"-PbenchHeap={args.heap}", f"-PbenchRounds={args.rounds}",
                        f"-PbenchCpuShare={args.cpu_share}", "-PbenchFreeze", f"-PbenchPort={free_port()}", f"-PbenchLabel={label}"]
+                cmd += [f"-PbenchWidth={args.width}"] if args.width else []
+                cmd += [f"-PbenchHeight={args.height}"] if args.height else []
                 log = open(out / f"{label}.log", "w")
                 procs.append((side, label, subprocess.Popen(cmd, cwd=tree, stdout=log, stderr=subprocess.STDOUT,
                                                                 start_new_session=True)))
@@ -232,8 +236,9 @@ def main():
         text += "\n\n" + pictures
         if unstable:
             text += "\nA build rendered the same scene differently, so the world isn't frozen and nothing can be compared."
+        size = f", {args.width or 'default'}x{args.height or 'default'}" if args.width or args.height else ""
         header = (f"base {refs['base']}, candidate {refs['candidate']}{'' if args.candidate else ' + working tree'}\n"
-                  f"{args.cores} cores and {args.heap} heap per side, renderCpuShare {args.cpu_share}, {args.rounds} rounds\n\n")
+                  f"{args.cores} cores and {args.heap} heap per side, renderCpuShare {args.cpu_share}, {args.rounds} rounds{size}\n\n")
         (out / "summary.txt").write_text(header + text + "\n")
         print("\n" + text + f"\n\nSaved in {out}")
         return 1 if regressed or unstable or (differ and not args.pictures_may_differ) else 0
