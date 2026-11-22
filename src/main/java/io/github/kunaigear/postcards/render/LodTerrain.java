@@ -3,7 +3,16 @@ package io.github.kunaigear.postcards.render;
 import io.github.kunaigear.postcards.Postcards;
 import io.github.kunaigear.postcards.mixin.ChunkMapInvoker;
 import io.github.kunaigear.postcards.obscura.renderer.ChunkMeshCache;
+import com.mojang.serialization.Codec;
+import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.visitors.CollectFields;
+import net.minecraft.nbt.visitors.FieldSelector;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
@@ -13,6 +22,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -44,6 +54,7 @@ final class LodTerrain {
     private static final long BUSY_READ_NANOS = 1_000_000_000L;
     /** Reading stops after this long; the picture then has the distant terrain read so far. */
     private static final long MAX_READ_NANOS = 300_000_000_000L;
+    private static final int CURRENT_DATA_VERSION = SharedConstants.getCurrentVersion().dataVersion().version();
 
     final int minX, minZ, sizeX, sizeZ, minCx, minCz, chunksX, chunksZ;
     private final int minY;
@@ -123,7 +134,7 @@ final class LodTerrain {
         wanted.sort((a, b) -> Integer.compare(dist2(a, ccx, ccz), dist2(b, ccx, ccz)));
 
         LodTerrain lod = new LodTerrain(level, minCx, minCz, maxCx - minCx + 1, maxCz - minCz + 1);
-        ChunkMapInvoker storage = (ChunkMapInvoker) level.getChunkSource().chunkMap;
+        ChunkMap chunkMap = level.getChunkSource().chunkMap;
         Deque<CompletableFuture<Optional<CompoundTag>>> inFlight = new ArrayDeque<>();
         Deque<ChunkPos> inFlightPos = new ArrayDeque<>();
         int next = 0, cached = 0;
@@ -148,7 +159,7 @@ final class LodTerrain {
                     if (Postcards.serverBusy() && now - lastRequest < BUSY_READ_NANOS) break;
                     ChunkPos p = wanted.get(next++);
                     LodCache.reading(level, p);
-                    inFlight.add(storage.postcards$readChunk(p));
+                    inFlight.add(scan(chunkMap, p));
                     inFlightPos.add(p);
                     lastRequest = now;
                 }
@@ -160,8 +171,7 @@ final class LodTerrain {
                 ChunkPos p = inFlightPos.poll();
                 Column column = null;
                 try {
-                    Optional<CompoundTag> tag = f.join();
-                    column = tag.map(t -> Column.parse(level, t)).orElse(Column.NONE);
+                    column = f.join().map(t -> Column.parse(level, t)).orElse(Column.NONE);
                 } catch (Exception e) {
                     // A chunk that can't be read or parsed is simply left out (and read again next time).
                 }
@@ -176,6 +186,21 @@ final class LodTerrain {
         Postcards.LOGGER.info("LOD: {} of {} chunks for distant terrain ({} from the cache) in {} ms", lod.chunks, wanted.size(),
                 cached, (System.nanoTime() - start) / 1_000_000);
         return lod.chunks > 0 ? lod : null;
+    }
+
+    /**
+     * The parts of a saved chunk {@link Column#parse} reads, without building the rest: the block ticks alone are a
+     * sixth of a chunk, as thousands of small tags.
+     */
+    private static CompletableFuture<Optional<CompoundTag>> scan(ChunkMap chunkMap, ChunkPos pos) {
+        CollectFields fields = new CollectFields(new FieldSelector(IntTag.TYPE, "DataVersion"), new FieldSelector(StringTag.TYPE, "Status"),
+                new FieldSelector(CompoundTag.TYPE, SerializableChunkData.HEIGHTMAPS_TAG), new FieldSelector(ListTag.TYPE, SerializableChunkData.SECTIONS_TAG));
+        return chunkMap.chunkScanner().scanChunk(pos, fields).thenCompose(done -> {
+            if (!(fields.getResult() instanceof CompoundTag tag)) return CompletableFuture.completedFuture(Optional.empty());
+            // Saved by an older version: read it whole, so the game upgrades it first.
+            if (tag.getIntOr("DataVersion", -1) < CURRENT_DATA_VERSION) return ((ChunkMapInvoker) chunkMap).postcards$readChunk(pos);
+            return CompletableFuture.completedFuture(Optional.of(tag));
+        });
     }
 
     /** Cosine of the angle between the view direction and the point {@code y} above (below) the camera on a column. */
@@ -205,11 +230,16 @@ final class LodTerrain {
         /** A chunk that isn't saved, has no surface yet (it's still being generated) or no blocks at all. */
         static final Column NONE = new Column(new short[0], 0, 0, new LevelChunkSection[0], new DataLayer[0], new DataLayer[0], 64);
 
+        /**
+         * Reads the tag the way {@link SerializableChunkData#parse} does, but only the heightmaps and the sections
+         * kept: decoding every section's palettes, the ticks and the rest made this most of a render's garbage.
+         */
         static Column parse(ServerLevel level, CompoundTag tag) {
-            SerializableChunkData data = SerializableChunkData.parse(level, level.palettedContainerFactory(), tag);
-            if (!data.chunkStatus().isOrAfter(ChunkStatus.FULL)) return NONE;
-            long[] top = data.heightmaps().get(Heightmap.Types.WORLD_SURFACE);
-            long[] floor = data.heightmaps().get(Heightmap.Types.OCEAN_FLOOR);
+            if (tag.getString("Status").isEmpty()) throw new IllegalArgumentException("chunk without a status");
+            if (!SerializableChunkData.getChunkStatusFromTag(tag).isOrAfter(ChunkStatus.FULL)) return NONE;
+            CompoundTag heightmaps = tag.getCompoundOrEmpty(SerializableChunkData.HEIGHTMAPS_TAG);
+            long[] top = heightmaps.getLongArray(Heightmap.Types.WORLD_SURFACE.getSerializationKey()).orElse(null);
+            long[] floor = heightmaps.getLongArray(Heightmap.Types.OCEAN_FLOOR.getSerializationKey()).orElse(null);
             if (top == null) return NONE;
             int minY = level.getMinY();
             int bits = Mth.ceillog2(level.getHeight() + 1);
@@ -227,22 +257,35 @@ final class LodTerrain {
                 lowY = Math.min(lowY, Math.min(t, f) - 6);
             }
             if (highY == Integer.MIN_VALUE) return NONE;
-            int low = Math.max(level.getMinSectionY(), lowY >> 4), high = (highY >> 4);
+            int low = Math.max(level.getMinSectionY(), lowY >> 4), high = Math.min(level.getMaxSectionY(), highY >> 4);
             LevelChunkSection[] keep = new LevelChunkSection[high - low + 1];
             DataLayer[] sky = new DataLayer[keep.length], blk = new DataLayer[keep.length];
             // Roughly what this takes in memory, for the cache's size limit.
             long bytes = 256 * 2 + 3 * 16L * keep.length + 128;
-            for (SerializableChunkData.SectionData s : data.sectionData()) {
-                int i = s.y() - low;
+            PalettedContainerFactory containers = level.palettedContainerFactory();
+            ListTag sections = tag.getListOrEmpty(SerializableChunkData.SECTIONS_TAG);
+            for (int n = 0; n < sections.size(); n++) {
+                CompoundTag s = sections.getCompound(n).orElse(null);
+                if (s == null) continue;
+                int i = s.getByteOr("Y", (byte) 0) - low;
                 if (i < 0 || i >= keep.length) continue;
-                keep[i] = s.chunkSection();
-                sky[i] = s.skyLight();
-                blk[i] = s.blockLight();
-                if (keep[i] != null) bytes += keep[i].getSerializedSize() + 64;
+                var blocks = s.getCompound("block_states").map(t -> decode(containers.blockStatesContainerCodec(), t))
+                        .orElseGet(containers::createForBlockStates);
+                var biomes = s.getCompound("biomes").map(t -> decode(containers.biomeContainerCodec(), t))
+                        .orElseGet(containers::createForBiomes);
+                keep[i] = new LevelChunkSection(blocks, biomes);
+                sky[i] = s.getByteArray(SerializableChunkData.SKY_LIGHT_TAG).map(DataLayer::new).orElse(null);
+                blk[i] = s.getByteArray(SerializableChunkData.BLOCK_LIGHT_TAG).map(DataLayer::new).orElse(null);
+                bytes += keep[i].getSerializedSize() + 64;
                 if (sky[i] != null && !sky[i].isEmpty()) bytes += DataLayer.SIZE + 16;
                 if (blk[i] != null && !blk[i].isEmpty()) bytes += DataLayer.SIZE + 16;
             }
             return new Column(heights, highY, low, keep, sky, blk, bytes);
+        }
+
+        /** Like the game's own reading: what can be read of a damaged section is kept. */
+        private static <T> T decode(Codec<T> codec, CompoundTag tag) {
+            return codec.parse(NbtOps.INSTANCE, tag).promotePartial(error -> {}).getOrThrow(IllegalArgumentException::new);
         }
     }
 
