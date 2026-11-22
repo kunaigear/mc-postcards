@@ -988,18 +988,19 @@ final class RealisticShader {
     }
 
     /**
-     * Screen-space ambient occlusion (after Alchemy AO), at half resolution: how much of the hemisphere above each
+     * Screen-space ambient occlusion (after Alchemy AO), at half resolution at 1080p and in as many cells as that in
+     * bigger pictures (it's soft): how much of the hemisphere above each
      * surface the geometry around it on screen covers, within {@link #AO_RADIUS} blocks. 1 = open, also where
      * there's no surface. Darkens canopy interiors, plants and the ground under trees, which Minecraft's corner
      * shading leaves alone.
      */
     private static float[] ambientOcclusion(float[] dist, float[] vdx, float[] vdy, float[] vdz, GBuffer gb, byte[] mat,
                                             int w, int h, double pixelAngle) {
-        int hw = Math.max(1, w / 2), hh = Math.max(1, h / 2), m = hw * hh;
+        int f = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080)))), hw = (w + f - 1) / f, hh = (h + f - 1) / f, m = hw * hh;
         float[] hd = new float[m], px = new float[m], py = new float[m], pz = new float[m], nx = new float[m], ny = new float[m], nz = new float[m];
         for (int y = 0; y < hh; y++) {
             for (int x = 0; x < hw; x++) {
-                int j = y * hw + x, i = Math.min(h - 1, y * 2) * w + Math.min(w - 1, x * 2);
+                int j = y * hw + x, i = Math.min(h - 1, y * f) * w + Math.min(w - 1, x * f);
                 float d = dist[i];
                 hd[j] = d;
                 if (!Float.isFinite(d)) continue;
@@ -1018,7 +1019,7 @@ final class RealisticShader {
             for (int x = 0; x < hw; x++) {
                 int j = y * hw + x;
                 if (!Float.isFinite(hd[j])) { ao[j] = 1; continue; }
-                double radius = Math.clamp(AO_RADIUS / (hd[j] * pixelAngle * 2), 1.5, 40);
+                double radius = Math.clamp(AO_RADIUS / (hd[j] * pixelAngle * f), 1.5, 40);
                 int spiral = ((x & 3) * 4 + (y & 3)) * AO_SAMPLES;
                 double sum = 0;
                 for (int k = 0; k < AO_SAMPLES; k++) {
@@ -1036,7 +1037,7 @@ final class RealisticShader {
             }
         }
         ao = softenShadows(ao, hd, hw, hh, 2);
-        // Back to full resolution, from the half-resolution neighbours at a similar distance.
+        // Back to full resolution, from the low-resolution neighbours at a similar distance.
         float[] out = new float[w * h];
         for (int y = 0; y < h; y++) {
             Throttle.checkpoint();
@@ -1044,7 +1045,7 @@ final class RealisticShader {
                 int i = y * w + x;
                 float d = dist[i];
                 if (!Float.isFinite(d)) { out[i] = 1; continue; }
-                double fx = Math.clamp(x / 2.0, 0, hw - 1), fy = Math.clamp(y / 2.0, 0, hh - 1);
+                double fx = Math.clamp(x / (double) f, 0, hw - 1), fy = Math.clamp(y / (double) f, 0, hh - 1);
                 int x0 = (int) fx, y0 = (int) fy;
                 // Open all around: the average is exactly 1.
                 boolean open = true;
