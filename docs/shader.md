@@ -29,8 +29,8 @@ lights the scene again from scratch:
 - **A physically based sky.** Sunlight is scattered by the air (blue sky), by haze (the bright glow around the
   sun) and absorbed by an ozone layer (the deep blue at dusk), in an Earth-sized atmosphere. Sunrise and sunset
   colour the sky, the sunlight and everything it lights.
-- **Volumetric clouds.** Cumulus clouds between y 900 and 1500, with flat bases and rounded tops, ray marched
-  through the layer. Light from the sun is followed through each cloud, so they're bright where the sun hits them,
+- **Volumetric clouds.** Cumulus clouds between y 900 and 1250, with flat bases and rounded tops, ray marched
+  through the layer. On clear days they stay small and flat, and the more cloud there is, the taller they grow. Light from the sun is followed through each cloud, so they're bright where the sun hits them,
   grey underneath, and get a silver edge when you look towards the sun. They change from day to day and with the
   weather, and cast soft shadows on the land when the sun is high.
 - **Sunlight and shadows.** Rays are traced through the world's blocks towards the sun (or the moon at night).

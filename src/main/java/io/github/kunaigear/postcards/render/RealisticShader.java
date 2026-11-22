@@ -69,7 +69,7 @@ final class RealisticShader {
     /** Light that gets through one leaf block. */
     private static final double LEAF_TRANSMITTANCE = 0.5;
     /** The layer of cumulus clouds, in blocks above sea level. */
-    private static final double CLOUD_BOTTOM = 900, CLOUD_TOP = 1500;
+    private static final double CLOUD_BOTTOM = 900, CLOUD_TOP = 1250;
     private static final double[] TORCH = {1.0, 0.56, 0.26};
     private static final double[] FLOOR_TINT = {0.86, 0.93, 1.1};
     /** How much of the sky's light reaches surfaces in shade. Below 1 for deeper, more contrasty shadows. */
@@ -1731,8 +1731,9 @@ final class RealisticShader {
             // Domain warping breaks up the regular blobs into cumulus-like shapes.
             double wx = Noise.fbm(px * 0.7 + 3.1, pz * 0.7, 2) - 0.5, wz = Noise.fbm(px * 0.7, pz * 0.7 - 5.3, 2) - 0.5;
             double v = Noise.fbm(px * 2.2 + wx * 1.2, pz * 2.2 + wz * 1.2, 4);
-            double edge = 1 - coverage;
-            return Math.clamp((v - edge) / Math.max(0.05, 1 - edge) * 1.6, 0, 1);
+            // The ramp doesn't shrink with the coverage below 0.35: on clear days the few clouds stay thin and
+            // flat instead of reaching the top of the layer from a small base.
+            return Math.clamp((v - (1 - coverage)) / Math.max(0.22, coverage / 1.6), 0, 1);
         }
 
         /** Cloud density at a point: flat bases, rounded tops where the cloud is thickest, eroded edges. */
@@ -1755,7 +1756,7 @@ final class RealisticShader {
             // With a low sun, cloud shadows would stretch for kilometres into streaks; fade them out instead.
             double strength = 0.75 * smoothstep(0.18, 0.45, atm.sy);
             if (coverage <= 0 || strength <= 0 || y >= CLOUD_BOTTOM) return 1;
-            double t = ((CLOUD_BOTTOM + CLOUD_TOP) * 0.4 - y) / atm.sy;
+            double t = (CLOUD_BOTTOM + 60 - y) / atm.sy;
             return 1 - strength * smoothstep(0.02, 0.35, shadowCover(x + atm.sx * t, z + atm.sz * t));
         }
 
