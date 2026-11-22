@@ -37,8 +37,8 @@ public interface EntityRenderer<T extends Entity> {
         }
 
         if (cachedModel != null) {
-            cachedModel.blockLight = new double[]{block};
-            cachedModel.skyLight = new double[]{sky};
+            cachedModel.blockLight = new float[]{(float) block};
+            cachedModel.skyLight = new float[]{(float) sky};
 
             if (transform == null) transform = new Matrix4d()
                     .translate(ent.position().toVector3f())
