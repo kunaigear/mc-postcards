@@ -831,8 +831,9 @@ final class RealisticShader {
             if (q.x * fx + q.y * fy + q.z * fz < 0.05) return -1;
             viewProjection.transformProject(x, y, z, p);
             if (p.x < -1 || p.x >= 1 || p.y < -1 || p.y >= 1) return -1;
-            px = (int) ((p.x + 1) * 0.5 * w);
-            py = h - 1 - (int) ((p.y + 1) * 0.5 * h);
+            // Just below 1, p + 1 can round up to 2.
+            px = Math.min(w - 1, (int) ((p.x + 1) * 0.5 * w));
+            py = h - 1 - Math.min(h - 1, (int) ((p.y + 1) * 0.5 * h));
             if (py >= row) return -2;
             return py * w + px;
         }
@@ -1464,7 +1465,7 @@ final class RealisticShader {
          */
         void prepareClouds(SimpleShader.Frame f, int w, int h, float[] dist, double[] depth, int fbW, int scale, double fadeStart) {
             if (flat != null || coverage <= 0 || cam.y >= CLOUD_TOP) return;
-            int cell = cloudCell = Math.max(2, (int) Math.round(w / 960.0));
+            int cell = cloudCell = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080))));
             cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
             Vector3d tmp = new Vector3d();

@@ -98,6 +98,8 @@ final class LightBlockers {
             if (sy < minSection || sy > maxSection) continue;
             LevelChunkSection section = chunk.getSection(i);
             if (!section.hasOnlyAir() && section.maybeHas(state -> kind(state) != CLEAR)) return SectionPos.sectionToBlockCoord(sy) + 15;
+            // Rays read this section as clear from now on too, even if a block is placed there during the render.
+            sections.putIfAbsent(SectionPos.asLong(cx, sy, cz), UNIFORM[CLEAR]);
         }
         return Integer.MIN_VALUE;
     }
