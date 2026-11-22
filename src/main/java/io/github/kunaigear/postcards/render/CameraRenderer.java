@@ -137,6 +137,7 @@ final class CameraRenderer {
                 stage = "shading";
                 long shadeStart = System.nanoTime();
                 if (gbuffer != null) {
+                    renderer.frame().framebuffer().releaseColor();
                     RealisticShader.apply(image, renderer.frame(), gbuffer, level, s.realistic(), lod, s.lodDistance());
                 } else {
                     if (lod != null) LodSimple.apply(image, renderer.frame(), lod, seeThrough, level, s.simple(), !"none".equals(s.shader()), s.lodDistance());

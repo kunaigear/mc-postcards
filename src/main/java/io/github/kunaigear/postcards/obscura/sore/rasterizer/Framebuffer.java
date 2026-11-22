@@ -11,7 +11,7 @@ import java.util.Arrays;
 
 public class Framebuffer {
     public final int width, height;
-    private final int[] colorBuffer;
+    private int[] colorBuffer;
     private final double[] depthBuffer;
 
     public Framebuffer(int width, int height) {
@@ -27,6 +27,11 @@ public class Framebuffer {
 
     public double[] getDepthBuffer() {
         return depthBuffer;
+    }
+
+    /** Frees the colour buffer once the picture is made, for shading that only needs the depth: it's large at 4K. */
+    public void releaseColor() {
+        colorBuffer = null;
     }
 
     public void clearColor(int color) {

@@ -1011,9 +1011,12 @@ final class RealisticShader {
         return out;
     }
 
-    /** Separable blur that only mixes pixels at a similar distance, so shadows don't bleed across edges. */
+    /**
+     * Separable blur that only mixes pixels at a similar distance, so shadows don't bleed across edges. Writes the
+     * result back into {@code shadow}, which saves a picture-sized array.
+     */
     private static float[] softenShadows(float[] shadow, float[] dist, int w, int h, int r) {
-        float[] tmp = new float[shadow.length], out = new float[shadow.length];
+        float[] tmp = new float[shadow.length], out = shadow;
         double[] tent = new double[2 * r + 1];
         for (int k = -r; k <= r; k++) tent[k + r] = 1 - Math.abs(k) / (r + 1.0);
         for (int pass = 0; pass < 2; pass++) {
