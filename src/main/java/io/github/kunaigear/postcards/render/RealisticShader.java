@@ -1370,12 +1370,50 @@ final class RealisticShader {
                 }
             }
             if (withClouds && dy > 0.005 && coverage > 0 && cam.y < CLOUD_TOP) {
-                cloud(dx, dy, dz, REFLECTION_STEPS, Noise.hash((int) (dx * 7919), (int) (dy * 6007), (int) (dz * 4721)), cl);
+                reflectedClouds(dx, dy, dz, cl);
                 for (int k = 0; k < 3; k++) out[k] = out[k] * cl[3] + cl[k];
             }
         }
 
         private final double[] cl = new double[4];
+        /**
+         * Clouds by direction for reflections, in cells of {@link #REFLECTION_CELL} by azimuth and elevation, each
+         * worked out the first time a reflection needs it (NaN until then). Waves blur reflections, so they don't
+         * need clouds for every pixel. One row of azimuths per elevation, made as needed.
+         */
+        private static final double REFLECTION_CELL = Math.toRadians(0.15);
+        private static final int REFLECTION_AZ = (int) Math.ceil(2 * Math.PI / REFLECTION_CELL);
+        private final float[][] reflected = new float[(int) Math.ceil(Math.PI / 2 / REFLECTION_CELL) + 2][];
+        private final double[] corner = new double[4];
+
+        private void reflectedClouds(double dx, double dy, double dz, double[] out) {
+            // Azimuth from -pi to pi, like atan2(dz, dx), and elevation.
+            double dh = Math.sqrt(dx * dx + dz * dz), az = dh > 0 ? Atmosphere.acos(Math.clamp(dx / dh, -1, 1)) : 0;
+            double fa = ((dz < 0 ? -az : az) + Math.PI) / REFLECTION_CELL, fe = (Math.PI / 2 - Atmosphere.acos(Math.min(1, dy))) / REFLECTION_CELL;
+            int a0 = (int) fa, e0 = Math.min((int) fe, reflected.length - 2);
+            double ta = fa - a0, te = fe - e0;
+            out[0] = out[1] = out[2] = out[3] = 0;
+            for (int j = 0; j < 4; j++) {
+                int a = (a0 + (j & 1)) % REFLECTION_AZ, e = e0 + (j >> 1);
+                float[] row = reflected[e];
+                if (row == null) {
+                    row = reflected[e] = new float[REFLECTION_AZ * 4];
+                    java.util.Arrays.fill(row, Float.NaN);
+                }
+                if (Float.isNaN(row[a * 4])) {
+                    double el = e * REFLECTION_CELL, ca = a * REFLECTION_CELL - Math.PI, ry = Math.sin(el);
+                    if (ry > 0.005) {
+                        cloud(Math.cos(el) * Math.cos(ca), ry, Math.cos(el) * Math.sin(ca), CLOUD_STEPS, 0.5, corner);
+                    } else {
+                        corner[0] = corner[1] = corner[2] = 0;
+                        corner[3] = 1;
+                    }
+                    for (int k = 0; k < 4; k++) row[a * 4 + k] = (float) corner[k];
+                }
+                double wt = ((j & 1) == 0 ? 1 - ta : ta) * ((j >> 1) == 0 ? 1 - te : te);
+                for (int k = 0; k < 4; k++) out[k] += row[a * 4 + k] * wt;
+            }
+        }
         /** Clouds over the picture in cells of cloudCell pixels: light (r, g, b) and what's left of the sky behind (a). */
         private float[] cloudLight;
         private int cloudW, cloudH, cloudCell = 2;
@@ -1490,7 +1528,7 @@ final class RealisticShader {
 
         /** Extinction of cloud at density 1, per block. */
         private static final double CLOUD_EXTINCTION = 0.045;
-        private static final int CLOUD_STEPS = 32, REFLECTION_STEPS = 14;
+        private static final int CLOUD_STEPS = 32;
         private static final double[] LIGHT_STEPS = {18, 40, 85, 170};
 
         /**
