@@ -747,7 +747,7 @@ final class RealisticShader {
     static final class Reflections {
         private static final int STEPS = 64;
         private final Matrix4d viewProjection;
-        private final Vector3d cam, q = new Vector3d(), p = new Vector3d();
+        private final Vector3d cam;
         private final float[] r, g, b, dist;
         private final int w, h;
         private final double fx, fy, fz;
@@ -790,26 +790,35 @@ final class RealisticShader {
 
         /** Returns how much of the reflection was found (0-1, fading towards the picture's edges) and its colour. */
         double trace(double ox, double oy, double oz, double dx, double dy, double dz, double[] out) {
+            // The ray relative to the camera and in clip space, where both are linear in t.
+            Matrix4d m = viewProjection;
+            qx = ox - cam.x; qy = oy - cam.y; qz = oz - cam.z;
+            this.dx = dx; this.dy = dy; this.dz = dz;
+            front = qx * fx + qy * fy + qz * fz; frontD = dx * fx + dy * fy + dz * fz;
+            clipX = m.m00() * ox + m.m10() * oy + m.m20() * oz + m.m30(); clipXD = m.m00() * dx + m.m10() * dy + m.m20() * dz;
+            clipY = m.m01() * ox + m.m11() * oy + m.m21() * oz + m.m31(); clipYD = m.m01() * dx + m.m11() * dy + m.m21() * dz;
+            clipW = m.m03() * ox + m.m13() * oy + m.m23() * oz + m.m33(); clipWD = m.m03() * dx + m.m13() * dy + m.m23() * dz;
             double t = 0, dt = 0.35, prevT = 0;
             for (int s = 0; s < STEPS; s++) {
                 prevT = t;
                 t += dt;
                 dt *= 1.13;
-                int j = project(ox + dx * t, oy + dy * t, oz + dz * t);
+                int j = project(t);
                 if (j == -1) return 0;
                 if (j == -2) continue;
-                double rd = q.length();
-                if (rd < nearest[py / TILE * tilesX + px / TILE]) continue;
+                double rd2 = distance2(t);
+                float near = nearest[py / TILE * tilesX + px / TILE];
+                if (rd2 < (double) near * near) continue;
                 double sd = dist[j];
                 if (!Double.isFinite(sd)) continue;
-                if (rd < sd) continue;
-                if (rd - sd > Math.max(1.5, sd * 0.04) + dt * 1.5) continue; // passed behind something
+                if (rd2 < sd * sd) continue;
+                if (Math.sqrt(rd2) - sd > Math.max(1.5, sd * 0.04) + dt * 1.5) continue; // passed behind something
                 // Narrow down where the ray meets the surface.
                 double lo = prevT, hi = t;
                 for (int k = 0; k < 5; k++) {
                     double mid = (lo + hi) * 0.5;
-                    int m = project(ox + dx * mid, oy + dy * mid, oz + dz * mid);
-                    if (m >= 0 && Double.isFinite(dist[m]) && q.length() >= dist[m]) { hi = mid; j = m; } else lo = mid;
+                    int mj = project(mid);
+                    if (mj >= 0 && Double.isFinite(dist[mj]) && distance2(mid) >= (double) dist[mj] * dist[mj]) { hi = mid; j = mj; } else lo = mid;
                 }
                 out[0] = r[j]; out[1] = g[j]; out[2] = b[j];
                 // Fade out towards the edges of the picture, where the reflected object may be cut off.
@@ -820,18 +829,26 @@ final class RealisticShader {
             return 0;
         }
 
+        /** The ray of the current {@link #trace}, relative to the camera, along it and in clip space. */
+        private double qx, qy, qz, dx, dy, dz, front, frontD, clipX, clipXD, clipY, clipYD, clipW, clipWD;
+
+        private double distance2(double t) {
+            double x = qx + dx * t, y = qy + dy * t, z = qz + dz * t;
+            return x * x + y * y + z * z;
+        }
+
         /**
-         * Pixel a point is drawn at (q = the point relative to the camera), -1 when off screen or behind the camera,
-         * -2 when that pixel isn't shaded yet.
+         * Pixel the point at t along the ray is drawn at, -1 when off screen or behind the camera, -2 when that pixel
+         * isn't shaded yet.
          */
-        private int project(double x, double y, double z) {
-            q.set(x - cam.x, y - cam.y, z - cam.z);
-            if (q.x * fx + q.y * fy + q.z * fz < 0.05) return -1;
-            viewProjection.transformProject(x, y, z, p);
-            if (p.x < -1 || p.x >= 1 || p.y < -1 || p.y >= 1) return -1;
-            // Just below 1, p + 1 can round up to 2.
-            px = Math.min(w - 1, (int) ((p.x + 1) * 0.5 * w));
-            py = h - 1 - Math.min(h - 1, (int) ((p.y + 1) * 0.5 * h));
+        private int project(double t) {
+            if (front + frontD * t < 0.05) return -1;
+            double inv = 1 / (clipW + clipWD * t);
+            double x = (clipX + clipXD * t) * inv, y = (clipY + clipYD * t) * inv;
+            if (x < -1 || x >= 1 || y < -1 || y >= 1) return -1;
+            // Just below 1, x + 1 can round up to 2.
+            px = Math.min(w - 1, (int) ((x + 1) * 0.5 * w));
+            py = h - 1 - Math.min(h - 1, (int) ((y + 1) * 0.5 * h));
             if (py >= row) return -2;
             return py * w + px;
         }
