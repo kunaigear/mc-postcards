@@ -64,13 +64,13 @@ from disk; the other two find it in the [distant terrain cache](distant-terrain.
 
 | Shader | Village | Peaks | Of that, shading and encoding |
 |---|---|---|---|
-| `none` | 27–42 s | 23–24 s | 1–3 s |
-| `simple` | 20 s | 16 s | 2–3.5 s |
-| `realistic` | 32–33 s | 24–26 s | 11.5–13.5 s |
+| `none` | 28–38 s | 22–24.5 s | 1–3 s |
+| `simple` | 19 s | 15.5 s | 2–3.5 s |
+| `realistic` | 30–33.5 s | 21.5–23 s | 10–13.5 s |
 
-Loading the chunks in view takes 3–4 s (11 s for the first render), building their geometry 3–11 s, drawing the
-frame 4.5–8.5 s, and reading the distant terrain 8–11 s from disk or about 1 s from the cache. There were at most
-two hitches per render, and the worst second had 19–20 TPS. The idle server had no hitches.
+Loading the chunks in view takes 3–5 s, building their geometry 2.5–11 s, drawing the frame 4–9 s, and reading the
+distant terrain 8–11 s from disk or 1–2 s from the cache. There were at most two hitches per render, and the worst
+second had 19–20 TPS. The idle server had no hitches.
 
 ### Weaker hosts
 
@@ -115,25 +115,26 @@ Most of a render's time goes into building geometry for the chunks in view and d
 `width` and `height` go up to 7680×4320 (8K). The default is 1920×1080. At the same aspect ratio, loading chunks,
 building geometry and reading distant terrain cost the same at any size. Drawing the frame and most of the shading
 grow with the number of pixels, and `ssaa: 2` draws twice the width and height internally. The realistic shader's
-clouds don't: bigger pictures march them in bigger cells, as many as at 1080p.
+clouds and ambient occlusion don't: bigger pictures work them out in bigger cells, as many as at 1080p.
 
-Time per render in two runs of the [render benchmark](development.md#render-benchmark), on 2 cores with a 3 GB
-heap and two rounds each: one at the default 1920×1080, one at 4K with `-PbenchWidth=3840 -PbenchHeight=2160`.
+Time per render in runs of the [render benchmark](development.md#render-benchmark), on 2 cores with a 3 GB heap and
+two rounds each: one at the default 1920×1080, two at 4K with `-PbenchWidth=3840 -PbenchHeight=2160`.
 
 | Shader | Village 1080p | Village 4K | Peaks 1080p | Peaks 4K |
 |---|---|---|---|---|
-| `none` | 27–42 s | 39–55 s | 23–24 s | 41–42 s |
-| `simple` | 20 s | 34–37 s | 16 s | 36–37 s |
-| `realistic` | 32–33 s | 71–75 s | 24–26 s | 59–62 s |
+| `none` | 28–38 s | 37.5–53.5 s | 22–24.5 s | 38.5–42.5 s |
+| `simple` | 19 s | 32.5–34 s | 15.5 s | 32.5–35 s |
+| `realistic` | 30–33.5 s | 61–67.5 s | 21.5–23 s | 50.5–56.5 s |
 
-- All twelve renders took 590 s at 4K against 302 s at 1080p, and 134 s of render-thread CPU against 59 s. Drawing
-  went from 71 s to 207 s and shading from 72 s to 223 s.
-- **Memory:** at 1080p the heap peaked at 1.6 GB. At 4K it peaked at 2.7 GB of the 3 GB, and the garbage collector
-  sometimes ran out of room to move objects, with pauses of up to 0.3 s and a worst second of 19 TPS. Give a server
-  that renders 4K with the realistic shader at least 4 GB of heap.
+- All twelve renders took 536–543 s at 4K against 289 s at 1080p, and 120 s of render-thread CPU against 57 s.
+  Drawing went from 67 s to 167–169 s and shading from 66 s to 206–208 s.
+- **Memory:** at 1080p the heap peaked at 1.6 GB. At 4K it peaked at 2.6 GB of the 3 GB in one run. In the other it
+  filled the 3 GB and the garbage collector ran out of room to move objects, with one full collection of 0.43 s and
+  a worst second of 17 TPS. Give a server that renders 4K with the realistic shader at least 4 GB of heap.
 - **Picture size:** a 4K JPEG was 2–3.8 MB, against 0.5–1.1 MB at 1080p, well within Discord's 10 MB limit.
 
-8K is for big servers. One round at 7680×4320 with a 14 GB heap took 104–118 s per render without a shader or with
-`simple`, and 191–244 s with `realistic`: 877 s for the six, against 295 s per round at 4K, about 3×. The heap
-peaked at 7.7 GB, and the longest garbage collection paused the server for 0.3 s. The JPEGs were 5.8–7.8 MB,
-close to Discord's limit, so a busier scene may be sent at lower quality.
+8K is for big servers. Measured on an earlier build, which drew and shaded about a tenth slower at 4K than this one:
+one round at 7680×4320 with a 14 GB heap took 104–118 s per render without a shader or with `simple`, and 191–244 s
+with `realistic`: 877 s for the six, against 295 s per round at 4K, about 3×. The heap peaked at 7.7 GB, and the
+longest garbage collection paused the server for 0.3 s. The JPEGs were 5.8–7.8 MB, close to Discord's limit, so a
+busier scene may be sent at lower quality.

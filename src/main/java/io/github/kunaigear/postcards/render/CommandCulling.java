@@ -55,9 +55,9 @@ public final class CommandCulling {
         depth = new double[0];
     }
 
-    /** A fragment was drawn at framebuffer index {@code idx}, so the depth there may have changed. */
-    public static void drawn(int idx) {
-        drawnSince[(idx / width >> TILE_SHIFT) * tilesX + (idx % width >> TILE_SHIFT)] = true;
+    /** A fragment was drawn at framebuffer column x and row y, so the depth there may have changed. */
+    public static void drawn(int x, int y) {
+        drawnSince[(y >> TILE_SHIFT) * tilesX + (x >> TILE_SHIFT)] = true;
     }
 
     /** {@code viewProjection} is the projection times the view matrix, as the pipeline multiplies them. */
