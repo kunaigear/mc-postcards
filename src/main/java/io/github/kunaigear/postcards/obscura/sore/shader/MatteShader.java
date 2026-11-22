@@ -8,7 +8,6 @@ package io.github.kunaigear.postcards.obscura.sore.shader;
 import io.github.kunaigear.postcards.obscura.sore.Uniforms;
 import io.github.kunaigear.postcards.obscura.sore.model.Model;
 import net.minecraft.util.ARGB;
-import org.joml.Vector3d;
 import org.joml.Vector4d;
 
 public final class MatteShader implements Shader {
@@ -32,6 +31,11 @@ public final class MatteShader implements Shader {
 
     @Override
     public int fragment(FragmentIn in, Uniforms uniforms) {
+        return shade(in, uniforms, in.texture.sampleAnimated(in.u, in.v, uniforms.time));
+    }
+
+    /** {@link #fragment} with the texel at the fragment's texture coordinates already sampled. */
+    public static int shade(FragmentIn in, Uniforms uniforms, int tex) {
         double nx = Math.abs(in.localNormalX);
         double ny = in.localNormalY;
         double nz = Math.abs(in.localNormalZ);
@@ -49,7 +53,6 @@ public final class MatteShader implements Shader {
         ambientLight = Math.max(ambientLight, 0.1);
 
         double light = (ambientLight - Math.min(1.0, 0.8f - 0.9f * in.ao)) * faceLight;
-        int tex = in.texture.sampleAnimated(in.u, in.v, uniforms.time);
         in.texel = tex;
 
         int alpha = (tex >>> 24) & 0xFF;
@@ -61,12 +64,18 @@ public final class MatteShader implements Shader {
         double g = texG * light * UNIT[ARGB.green(in.tint)];
         double b = texB * light * UNIT[ARGB.blue(in.tint)];
 
-        Vector3d fragPos = new Vector3d(in.worldX, in.worldY, in.worldZ);
-        double dist = fragPos.distance(uniforms.cameraPos);
+        double dx = in.worldX - uniforms.cameraPos.x, dy = in.worldY - uniforms.cameraPos.y, dz = in.worldZ - uniforms.cameraPos.z;
+        double dist2 = dx * dx + dy * dy + dz * dz;
 
         // Nearer than where the fog starts, the factor below is at least 1 and clamps to exactly 1.
-        double fogFactor = dist <= uniforms.fogStart && uniforms.fogEnd > uniforms.fogStart ? 1.0
-                : (uniforms.fogEnd - dist) / (uniforms.fogEnd - uniforms.fogStart);
+        double fogFactor;
+        if (uniforms.fogEnd > uniforms.fogStart && uniforms.fogStart >= 0 && dist2 <= uniforms.fogStart * uniforms.fogStart) {
+            fogFactor = 1.0;
+        } else {
+            double dist = Math.sqrt(dist2);
+            fogFactor = dist <= uniforms.fogStart && uniforms.fogEnd > uniforms.fogStart ? 1.0
+                    : (uniforms.fogEnd - dist) / (uniforms.fogEnd - uniforms.fogStart);
+        }
         fogFactor = Math.clamp(fogFactor, 0.0f, 1.0f);
 
         int fogColor = uniforms.fogColor;

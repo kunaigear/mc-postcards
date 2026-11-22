@@ -168,92 +168,124 @@ public class SoftwareRasterizer implements Rasterizer {
         boolean record = shader instanceof MatteShader && (gbuffer != null || RenderFlags.noFog());
         double[] depthBuf = framebuffer.getDepthBuffer();
         int[] colorBuf = framebuffer.getColorBuffer();
+        // Recorded fragments are drawn without fog, which the realistic shader and distant terrain add themselves.
+        double fogStart = uniforms.fogStart, fogEnd = uniforms.fogEnd;
+        if (record) {
+            uniforms.fogStart = 1.0e9;
+            uniforms.fogEnd = 2.0e9;
+        }
+        try {
+            // Terrain textures have cut-out texels (leaves, plants): a fragment there is dropped before the rest of its
+            // attributes and its shading are worked out.
+            boolean matte = shader instanceof MatteShader;
+            int span = maxX - minX;
+            // How far rounding can move each weight: its terms' size, times the rows summed into it.
+            double extentX = Math.max(a.x(), Math.max(b.x(), c.x())) - Math.min(a.x(), Math.min(b.x(), c.x())) + span;
+            double extentY = Math.max(a.y(), Math.max(b.y(), c.y())) - Math.min(a.y(), Math.min(b.y(), c.y())) + (maxY - minY);
+            double rounding = 1e-15 * (maxY - minY + 8);
+            double err0 = rounding * (Math.abs(rowW0) + Math.abs(stepW0X) * extentX + Math.abs(stepW0Y) * extentY);
+            double err1 = rounding * (Math.abs(rowW1) + Math.abs(stepW1X) * extentX + Math.abs(stepW1Y) * extentY);
+            double err2 = rounding * (Math.abs(rowW2) + Math.abs(stepW2X) * extentX + Math.abs(stepW2Y) * extentY);
+            for (int y = minY; y <= maxY; y++, rowW0 += stepW0Y, rowW1 += stepW1Y, rowW2 += stepW2Y) {
+                // Only the part of the row inside all three edges, worked out from where each edge crosses it, with a
+                // pixel to spare: the test below still decides each pixel.
+                double lo = 0, hi = span;
+                lo = stepW0X > 0 ? Math.max(lo, -rowW0 / stepW0X) : lo;
+                lo = stepW1X > 0 ? Math.max(lo, -rowW1 / stepW1X) : lo;
+                lo = stepW2X > 0 ? Math.max(lo, -rowW2 / stepW2X) : lo;
+                hi = stepW0X < 0 ? Math.min(hi, rowW0 / -stepW0X) : hi;
+                hi = stepW1X < 0 ? Math.min(hi, rowW1 / -stepW1X) : hi;
+                hi = stepW2X < 0 ? Math.min(hi, rowW2 / -stepW2X) : hi;
+                if (!(lo <= hi + 2)) continue;
+                int from = Math.max(0, (int) Math.floor(lo) - 1), to = Math.min(span, (int) Math.ceil(hi) + 1);
+                double rowDepth = rowW0 * a_z + rowW1 * b_z + rowW2 * c_z;
 
-        for (int y = minY; y <= maxY; y++) {
-            double w0 = rowW0;
-            double w1 = rowW1;
-            double w2 = rowW2;
+                int rowStartIdx = y * fbWidth;
 
-            double depthRow = w0 * a_z + w1 * b_z + w2 * c_z;
+                for (int k = from; k <= to; k++) {
+                    double w0 = rowW0 + k * stepW0X, w1 = rowW1 + k * stepW1X, w2 = rowW2 + k * stepW2X;
+                    int x = minX + k;
+                    if (w0 > err0 && w1 > err1 && w2 > err2 || w0 >= -err0 && w1 >= -err1 && w2 >= -err2
+                            && inside(w0, err0, b, c, x, y, area) && inside(w1, err1, c, a, x, y, area)
+                            && inside(w2, err2, a, b, x, y, area)) {
+                        double depthRow = rowDepth + k * depthStepX;
+                        int idx = rowStartIdx + x;
 
-            int rowStartIdx = y * fbWidth;
+                        if (depthRow <= depthBuf[idx]) {
+                            // perspective correction
+                            double recip = 1.0f / (w0 * a_invW + w1 * b_invW + w2 * c_invW);
 
-            for (int x = minX; x <= maxX; x++) {
-                if (w0 >= 0 && w1 >= 0 && w2 >= 0) {
-                    int idx = rowStartIdx + x;
+                            fIn.u = (w0 * attrU[0] + w1 * attrU[1] + w2 * attrU[2]) * recip;
+                            fIn.v = (w0 * attrV[0] + w1 * attrV[1] + w2 * attrV[2]) * recip;
+                            int texel = 0;
+                            if (matte) {
+                                texel = v0.texture.sampleAnimated(fIn.u, fIn.v, uniforms.time);
+                                if (texel >>> 24 == 0) continue;
+                            }
 
-                    if (depthRow <= depthBuf[idx]) {
-                        // perspective correction
-                        double recip = 1.0f / (w0 * a_invW + w1 * b_invW + w2 * c_invW);
+                            fIn.worldX = (w0 * attrWorldX[0] + w1 * attrWorldX[1] + w2 * attrWorldX[2]) * recip;
+                            fIn.worldY = (w0 * attrWorldY[0] + w1 * attrWorldY[1] + w2 * attrWorldY[2]) * recip;
+                            fIn.worldZ = (w0 * attrWorldZ[0] + w1 * attrWorldZ[1] + w2 * attrWorldZ[2]) * recip;
 
-                        fIn.worldX = (w0 * attrWorldX[0] + w1 * attrWorldX[1] + w2 * attrWorldX[2]) * recip;
-                        fIn.worldY = (w0 * attrWorldY[0] + w1 * attrWorldY[1] + w2 * attrWorldY[2]) * recip;
-                        fIn.worldZ = (w0 * attrWorldZ[0] + w1 * attrWorldZ[1] + w2 * attrWorldZ[2]) * recip;
+                            if (normals) {
+                                fIn.normalX = (w0 * attrNormalX[0] + w1 * attrNormalX[1] + w2 * attrNormalX[2]) * recip;
+                                fIn.normalY = (w0 * attrNormalY[0] + w1 * attrNormalY[1] + w2 * attrNormalY[2]) * recip;
+                                fIn.normalZ = (w0 * attrNormalZ[0] + w1 * attrNormalZ[1] + w2 * attrNormalZ[2]) * recip;
+                            }
 
-                        if (normals) {
-                            fIn.normalX = (w0 * attrNormalX[0] + w1 * attrNormalX[1] + w2 * attrNormalX[2]) * recip;
-                            fIn.normalY = (w0 * attrNormalY[0] + w1 * attrNormalY[1] + w2 * attrNormalY[2]) * recip;
-                            fIn.normalZ = (w0 * attrNormalZ[0] + w1 * attrNormalZ[1] + w2 * attrNormalZ[2]) * recip;
-                        }
+                            fIn.localNormalX = (w0 * attrLocalNormalX[0] + w1 * attrLocalNormalX[1] + w2 * attrLocalNormalX[2]) * recip;
+                            fIn.localNormalY = (w0 * attrLocalNormalY[0] + w1 * attrLocalNormalY[1] + w2 * attrLocalNormalY[2]) * recip;
+                            fIn.localNormalZ = (w0 * attrLocalNormalZ[0] + w1 * attrLocalNormalZ[1] + w2 * attrLocalNormalZ[2]) * recip;
 
-                        fIn.localNormalX = (w0 * attrLocalNormalX[0] + w1 * attrLocalNormalX[1] + w2 * attrLocalNormalX[2]) * recip;
-                        fIn.localNormalY = (w0 * attrLocalNormalY[0] + w1 * attrLocalNormalY[1] + w2 * attrLocalNormalY[2]) * recip;
-                        fIn.localNormalZ = (w0 * attrLocalNormalZ[0] + w1 * attrLocalNormalZ[1] + w2 * attrLocalNormalZ[2]) * recip;
+                            fIn.ao = (w0 * attrAO[0] + w1 * attrAO[1] + w2 * attrAO[2]) * recip;
+                            fIn.skyLight = (w0 * attrSkyLight[0] + w1 * attrSkyLight[1] + w2 * attrSkyLight[2]) * recip;
+                            fIn.blockLight = (w0 * attrBlockLight[0] + w1 * attrBlockLight[1] + w2 * attrBlockLight[2]) * recip;
 
-                        fIn.u = (w0 * attrU[0] + w1 * attrU[1] + w2 * attrU[2]) * recip;
-                        fIn.v = (w0 * attrV[0] + w1 * attrV[1] + w2 * attrV[2]) * recip;
+                            fIn.texture = v0.texture;
+                            fIn.tint = v0.tint;
+                            fIn.shade = v0.shade;
 
-                        fIn.ao = (w0 * attrAO[0] + w1 * attrAO[1] + w2 * attrAO[2]) * recip;
-                        fIn.skyLight = (w0 * attrSkyLight[0] + w1 * attrSkyLight[1] + w2 * attrSkyLight[2]) * recip;
-                        fIn.blockLight = (w0 * attrBlockLight[0] + w1 * attrBlockLight[1] + w2 * attrBlockLight[2]) * recip;
+                            CommandCulling.drawn(x, y);
+                            int src = matte ? MatteShader.shade(fIn, uniforms, texel) : shader.fragment(fIn, uniforms);
+                            if (record) recordFragment(src, fIn, uniforms, idx, x, y, gbuffer, seeThrough);
+                            int alpha = (src >>> 24) & 0xFF;
 
-                        fIn.texture = v0.texture;
-                        fIn.tint = v0.tint;
-                        fIn.shade = v0.shade;
-
-                        CommandCulling.drawn(idx);
-                        int src = record ? recordFragment(shader, fIn, uniforms, idx, x, y, gbuffer, seeThrough) : shader.fragment(fIn, uniforms);
-                        int alpha = (src >>> 24) & 0xFF;
-
-                        if (alpha == 255) {
-                            if (writeDepth) depthBuf[idx] = depthRow;
-                            colorBuf[idx] = src;
-                        } else if (alpha != 0) {
-                            colorBuf[idx] = blend(src, colorBuf[idx], alpha);
+                            if (alpha == 255) {
+                                if (writeDepth) depthBuf[idx] = depthRow;
+                                colorBuf[idx] = src;
+                            } else if (alpha != 0) {
+                                colorBuf[idx] = blend(src, colorBuf[idx], alpha);
+                            }
                         }
                     }
                 }
-
-                w0 += stepW0X;
-                w1 += stepW1X;
-                w2 += stepW2X;
-                depthRow += depthStepX;
             }
-
-            rowW0 += stepW0Y;
-            rowW1 += stepW1Y;
-            rowW2 += stepW2Y;
-        }
-    }
-
-    private int recordFragment(Shader shader, FragmentIn in, Uniforms uniforms, int idx, int x, int y, GBuffer gbuffer, SeeThrough seeThrough) {
-        double fogStart = uniforms.fogStart, fogEnd = uniforms.fogEnd;
-        uniforms.fogStart = 1.0e9;
-        uniforms.fogEnd = 2.0e9;
-        int src;
-        try {
-            src = shader.fragment(in, uniforms);
         } finally {
             uniforms.fogStart = fogStart;
             uniforms.fogEnd = fogEnd;
         }
+    }
+
+    /**
+     * Whether pixel (x, y)'s centre is on the inner side of the edge from p to q, for a weight w that rounding may have
+     * moved by up to err. The edge is worked out with its ends in a fixed order, so two triangles sharing it get exactly
+     * opposite answers and a pixel on it isn't left out by both, as the weights, summed differently, can leave it.
+     */
+    private static boolean inside(double w, double err, ScreenVertex p, ScreenVertex q, int x, int y, double area) {
+        if (w > err) return true;
+        if (w < -err) return false;
+        boolean swap = p.x() > q.x() || p.x() == q.x() && p.y() > q.y();
+        double e = swap ? -edge(q.x(), q.y(), p.x(), p.y(), x + 0.5, y + 0.5) : edge(p.x(), p.y(), q.x(), q.y(), x + 0.5, y + 0.5);
+        return (area < 0 ? -e : e) >= 0;
+    }
+
+    private void recordFragment(int src, FragmentIn in, Uniforms uniforms, int idx, int x, int y, GBuffer gbuffer, SeeThrough seeThrough) {
         if (gbuffer != null) gbuffer.record(x, y, in, uniforms, src);
         int alpha = src >>> 24;
         if (seeThrough != null && alpha > 0 && alpha < 255) {
             // Called before the fragment is blended, so the colour buffer still holds what's behind it.
             if (Double.isInfinite(framebuffer.getDepthBuffer()[idx])) seeThrough.record(idx, alpha, framebuffer.getColorBuffer()[idx]);
         }
-        return src;
     }
 
     @Override
