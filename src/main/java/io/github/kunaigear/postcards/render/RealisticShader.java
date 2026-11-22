@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4d;
+import org.joml.Matrix4dc;
 import org.joml.Vector3d;
 
 import java.awt.image.BufferedImage;
@@ -81,10 +82,12 @@ final class RealisticShader {
                       @org.jetbrains.annotations.Nullable LodTerrain lod, double lodFar) {
         int w = image.getWidth(), h = image.getHeight(), n = w * h;
         int[] px = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        double[] depth = f.framebuffer().getDepthBuffer();
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale();
         int samples = scale * scale;
         Vector3d cam = f.camera();
+        double[] depth = f.framebuffer().getDepthBuffer();
+        short[] bgMask = backgroundSamples(depth, w, h, fbW, scale);
+        ViewRays rays = new ViewRays(f.inverseViewProjection(), cam);
         double renderDistance = f.fogEnd();
 
         // Sun, moon and weather, from the same values Minecraft uses for its own sky.
@@ -132,6 +135,7 @@ final class RealisticShader {
         byte[] mat = new byte[n];
         BlockState lastState = null;
         int lastMat = SOLID;
+        double[] ray = new double[3];
         Vector3d tmp = new Vector3d();
         for (int y = 0; y < h; y++) {
             Throttle.checkpoint();
@@ -140,27 +144,25 @@ final class RealisticShader {
                 // The sample the G-buffer kept the opaque surface at (the centre one if there is none).
                 int os = gb.hasOpaque(i) ? gb.opaqueSample[i] : gb.centre;
                 int fbX = x * scale + os % scale, fbY = (h - 1 - y) * scale + os / scale;
-                double ndcY = (fbY + 0.5) / fbH * 2 - 1;
-                tmp.set((fbX + 0.5) / fbW * 2 - 1, ndcY, 1.0);
-                f.inverseViewProjection().transformProject(tmp);
-                double vx = tmp.x - cam.x, vy = tmp.y - cam.y, vz = tmp.z - cam.z, vl = Math.sqrt(vx * vx + vy * vy + vz * vz);
-                vdx[i] = (float) (vx / vl); vdy[i] = (float) (vy / vl); vdz[i] = (float) (vz / vl);
-                double d = depth[fbY * fbW + fbX];
-                if (Double.isInfinite(d) || !gb.hasOpaque(i)) {
+                rays.through((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, ray);
+                vdx[i] = (float) ray[0]; vdy[i] = (float) ray[1]; vdz[i] = (float) ray[2];
+                // An opaque surface drawn without depth leaves the background showing there.
+                if (!gb.hasOpaque(i) || (bgMask[i] >> os & 1) != 0) {
                     dist[i] = Float.POSITIVE_INFINITY;
                     continue;
                 }
-                tmp.set((fbX + 0.5) / fbW * 2 - 1, ndcY, d);
+                // Through the frame's own matrices: they're in floats, so far from the origin their eye isn't quite cam.
+                tmp.set((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, depth[fbY * fbW + fbX]);
                 f.inverseViewProjection().transformProject(tmp);
-                double ox = tmp.x - cam.x, oy = tmp.y - cam.y, oz = tmp.z - cam.z;
-                dist[i] = (float) Math.sqrt(ox * ox + oy * oy + oz * oz);
+                double ox = tmp.x, oy = tmp.y, oz = tmp.z;
+                dist[i] = (float) Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
                 int np = gb.normal[i];
                 double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
                 if (nx * vdx[i] + ny * vdy[i] + nz * vdz[i] > 0) { nx = -nx; ny = -ny; nz = -nz; }
-                BlockState state = blocks.getBlockState(cursor.set(Mth.floor(tmp.x - nx * 0.02), Mth.floor(tmp.y - ny * 0.02), Mth.floor(tmp.z - nz * 0.02)));
+                BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
                 int m;
                 if (state.isAir()) {
-                    m = leavesAround(blockers, tmp.x, tmp.y, tmp.z) ? LEAVES : SOLID;
+                    m = leavesAround(blockers, ox, oy, oz) ? LEAVES : SOLID;
                 } else {
                     if (state != lastState) { lastState = state; lastMat = material(state); }
                     m = lastMat;
@@ -169,9 +171,13 @@ final class RealisticShader {
                 if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
                 double ndl = nx * lx + ny * ly + nz * lz;
                 if (ndl <= 0 && m == SOLID) continue;
-                shadow[i] = (float) transmittanceToLight(blockers, tmp.x + nx * 0.03, tmp.y + ny * 0.03, tmp.z + nz * 0.03, lx, ly, lz, maxY);
+                shadow[i] = (float) transmittanceToLight(blockers, ox + nx * 0.03, oy + ny * 0.03, oz + nz * 0.03, lx, ly, lz, maxY);
             }
         }
+
+        // The rest needs only the background samples: free the depth buffer, it's large at 4K.
+        depth = null;
+        f.framebuffer().releaseDepth();
 
         // Pass 2: soften the shadows (depth-aware blur), so edges look like a real sun's penumbra.
         int radius = (int) Math.round(Math.max(1, w / 1300.0) * st.shadowSoftness);
@@ -179,7 +185,7 @@ final class RealisticShader {
         float[] occlusion = ambientOcclusion(dist, vdx, vdy, vdz, gb, mat, w, h, f.sampleAngle() * scale);
 
         // Clouds behind everything that isn't solid near terrain, at half resolution (they're soft anyway).
-        sky.prepareClouds(f, w, h, dist, depth, fbW, scale, fadeEnd * 0.55);
+        sky.prepareClouds(rays, w, h, dist, bgMask, fadeEnd * 0.55);
 
         // Pass 3: lighting.
         float[] hr = new float[n], hg = new float[n], hb = new float[n];
@@ -204,11 +210,7 @@ final class RealisticShader {
                 d[0] = vdx[i]; d[1] = vdy[i]; d[2] = vdz[i];
 
                 // Background (sky) samples in this pixel's supersampled block, and the colour behind them.
-                int bg = 0;
-                for (int sy2 = 0; sy2 < scale; sy2++) {
-                    int row = (fbYBase + sy2) * fbW + x * scale;
-                    for (int sx2 = 0; sx2 < scale; sx2++) if (Double.isInfinite(depth[row + sx2])) bg++;
-                }
+                int bgBits = bgMask[i], bg = Integer.bitCount(bgBits & 0xFFFF);
                 boolean opaque = Float.isFinite(dist[i]);
                 boolean translucent = gb.tDist[i] < (opaque ? dist[i] : Float.POSITIVE_INFINITY);
                 // What's behind the near terrain: distant (LOD) terrain where a ray finds some, otherwise the sky.
@@ -225,13 +227,9 @@ final class RealisticShader {
                         int traced = 0, hits = 0;
                         double sr = 0, sg = 0, sb = 0, msum = 0, dsum = 0;
                         for (int sy2 = 0; sy2 < scale; sy2++) {
-                            int row = (fbYBase + sy2) * fbW + x * scale;
                             for (int sx2 = 0; sx2 < scale; sx2++) {
-                                if (bg > 0 && !Double.isInfinite(depth[row + sx2])) continue;
-                                tmp.set((x * scale + sx2 + 0.5) / fbW * 2 - 1, (fbYBase + sy2 + 0.5) / fbH * 2 - 1, 1.0);
-                                f.inverseViewProjection().transformProject(tmp);
-                                double ex = tmp.x - cam.x, ey = tmp.y - cam.y, ez = tmp.z - cam.z, el = Math.sqrt(ex * ex + ey * ey + ez * ez);
-                                sd[0] = ex / el; sd[1] = ey / el; sd[2] = ez / el;
+                                if (bg > 0 && (bgBits >> (sy2 * scale + sx2) & 1) == 0) continue;
+                                rays.through((x * scale + sx2 + 0.5) / fbW * 2 - 1, (fbYBase + sy2 + 0.5) / fbH * 2 - 1, sd);
                                 traced++;
                                 if ((sd[1] <= 0 || cam.y <= lod.maxTop + 1) && !horizon.clear(sd[0], sd[1], sd[2], lodStart)
                                         && lod.trace(cam.x, cam.y, cam.z, sd[0], sd[1], sd[2], lodStart, lodFar, lodHit)) {
@@ -836,6 +834,49 @@ final class RealisticShader {
             py = h - 1 - Math.min(h - 1, (int) ((p.y + 1) * 0.5 * h));
             if (py >= row) return -2;
             return py * w + px;
+        }
+    }
+
+    /**
+     * Which samples of each pixel's supersampled block show the background (nothing drawn): bit
+     * {@code row * scale + column}, in the framebuffer's orientation, like {@link GBuffer#opaqueSample}.
+     */
+    private static short[] backgroundSamples(double[] depth, int w, int h, int fbW, int scale) {
+        short[] mask = new short[w * h];
+        for (int y = 0; y < h; y++) {
+            int fbY = (h - 1 - y) * scale;
+            for (int x = 0; x < w; x++) {
+                int m = 0;
+                for (int sy = 0; sy < scale; sy++) {
+                    int row = (fbY + sy) * fbW + x * scale;
+                    for (int sx = 0; sx < scale; sx++) if (Double.isInfinite(depth[row + sx])) m |= 1 << (sy * scale + sx);
+                }
+                mask[y * w + x] = (short) m;
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * Unit view directions through points of the picture, by normalised device coordinates. Unprojecting a point on
+     * the far plane and subtracting the camera is linear in x and y up to a positive factor, which normalising removes.
+     */
+    static final class ViewRays {
+        private final double ax, ay, az, bx, by, bz, cx, cy, cz;
+
+        ViewRays(Matrix4dc inverseViewProjection, Vector3d cam) {
+            Matrix4dc m = inverseViewProjection;
+            double s = m.m23() + m.m33() < 0 ? -1 : 1;
+            ax = s * (m.m00() - cam.x * m.m03()); ay = s * (m.m01() - cam.y * m.m03()); az = s * (m.m02() - cam.z * m.m03());
+            bx = s * (m.m10() - cam.x * m.m13()); by = s * (m.m11() - cam.y * m.m13()); bz = s * (m.m12() - cam.z * m.m13());
+            double w = m.m23() + m.m33();
+            cx = s * (m.m20() + m.m30() - cam.x * w); cy = s * (m.m21() + m.m31() - cam.y * w); cz = s * (m.m22() + m.m32() - cam.z * w);
+        }
+
+        void through(double ndcX, double ndcY, double[] out) {
+            double x = ax * ndcX + bx * ndcY + cx, y = ay * ndcX + by * ndcY + cy, z = az * ndcX + bz * ndcY + cz;
+            double l = Math.sqrt(x * x + y * y + z * z);
+            out[0] = x / l; out[1] = y / l; out[2] = z / l;
         }
     }
 
@@ -1463,12 +1504,12 @@ final class RealisticShader {
          * them a little: each ray starts at a slightly different depth (a dither), which the blur turns into smooth
          * gradients. In cells of 2x2 pixels at 1080p, and as many cells as that in bigger pictures: they're soft.
          */
-        void prepareClouds(SimpleShader.Frame f, int w, int h, float[] dist, double[] depth, int fbW, int scale, double fadeStart) {
+        void prepareClouds(ViewRays rays, int w, int h, float[] dist, short[] bgMask, double fadeStart) {
             if (flat != null || coverage <= 0 || cam.y >= CLOUD_TOP) return;
             int cell = cloudCell = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080))));
             cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
-            Vector3d tmp = new Vector3d();
+            double[] d = new double[3];
             for (int y = 0; y < cloudH; y++) {
                 Throttle.checkpoint();
                 for (int x = 0; x < cloudW; x++) {
@@ -1477,22 +1518,14 @@ final class RealisticShader {
                     boolean needed = false;
                     for (int j = 0; j < cell && !needed; j++) {
                         for (int i = 0; i < cell && !needed; i++) {
-                            int px = Math.min(w - 1, x * cell + i), py = Math.min(h - 1, y * cell + j);
-                            if (!(dist[py * w + px] < fadeStart)) needed = true;
-                            else {
-                                int row = (h - 1 - py) * scale;
-                                for (int sy = 0; sy < scale && !needed; sy++)
-                                    for (int sx = 0; sx < scale && !needed; sx++)
-                                        if (Double.isInfinite(depth[(row + sy) * fbW + px * scale + sx])) needed = true;
-                            }
+                            int p = Math.min(h - 1, y * cell + j) * w + Math.min(w - 1, x * cell + i);
+                            needed = !(dist[p] < fadeStart) || bgMask[p] != 0;
                         }
                     }
                     if (!needed) { c[o + 3] = -1; continue; }
                     double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
-                    tmp.set(ndcX, ndcY, 1.0);
-                    f.inverseViewProjection().transformProject(tmp);
-                    double dx = tmp.x - cam.x, dy = tmp.y - cam.y, dz = tmp.z - cam.z, l = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    dx /= l; dy /= l; dz /= l;
+                    rays.through(ndcX, ndcY, d);
+                    double dx = d[0], dy = d[1], dz = d[2];
                     if (dy <= 0.005) { c[o + 3] = 1; continue; }
                     // Interleaved gradient noise: a dither that blurs out evenly.
                     double ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
