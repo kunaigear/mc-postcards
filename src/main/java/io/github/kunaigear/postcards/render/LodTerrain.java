@@ -338,6 +338,79 @@ final class LodTerrain {
         }
     }
 
+    /**
+     * The horizon seen from a point: the steepest any column rises above it (height over horizontal distance), by
+     * compass direction, counting only columns at least {@code near} blocks away. A ray from that point which
+     * starts that far out and climbs more steeply passes over everything, so it can't hit anything.
+     */
+    Horizon horizon(double ox, double oy, double oz, double near) {
+        return new Horizon(ox, oy, oz, near);
+    }
+
+    final class Horizon {
+        private static final int BINS = 8192, LEVEL = 3;
+        private final double ox, oy, oz, near;
+        private final double[] slope = new double[BINS];
+
+        private Horizon(double ox, double oy, double oz, double near) {
+            this.ox = ox; this.oy = oy; this.oz = oz;
+            this.near = near;
+            Arrays.fill(slope, Double.NEGATIVE_INFINITY);
+            int size = 1 << LEVEL, lx = levelX[LEVEL], lz = levelZ[LEVEL];
+            short[] top = maxHeight[LEVEL];
+            for (int cz = 0; cz < lz; cz++) {
+                for (int cx = 0; cx < lx; cx++) {
+                    short t = top[cz * lx + cx];
+                    if (t == UNKNOWN) continue;
+                    double x0 = minX + cx * size, x1 = Math.min(x0 + size, minX + sizeX);
+                    double z0 = minZ + cz * size, z1 = Math.min(z0 + size, minZ + sizeZ);
+                    double nx = Math.max(0, Math.max(x0 - ox, ox - x1)), nz = Math.max(0, Math.max(z0 - oz, oz - z1));
+                    double fx = Math.max(Math.abs(x0 - ox), Math.abs(x1 - ox)), fz = Math.max(Math.abs(z0 - oz), Math.abs(z1 - oz));
+                    double hMin = Math.max(near, Math.sqrt(nx * nx + nz * nz)), hMax = Math.sqrt(fx * fx + fz * fz);
+                    if (hMax < near) continue;
+                    // A margin above the top, so rounding in the block walk can't matter.
+                    double rise = t + 1.01 - oy, s = rise >= 0 ? rise / hMin : rise / hMax;
+                    if (nx == 0 && nz == 0) {
+                        for (int i = 0; i < BINS; i++) slope[i] = Math.max(slope[i], s);
+                        continue;
+                    }
+                    // The directions the cell covers: it doesn't contain the point, so less than half a turn.
+                    double centre = turn((x0 + x1) * 0.5 - ox, (z0 + z1) * 0.5 - oz), lo = 0, hi = 0;
+                    for (int k = 0; k < 4; k++) {
+                        double a = turn(((k & 1) == 0 ? x0 : x1) - ox, ((k & 2) == 0 ? z0 : z1) - oz) - centre;
+                        if (a > 2) a -= 4;
+                        else if (a < -2) a += 4;
+                        lo = Math.min(lo, a);
+                        hi = Math.max(hi, a);
+                    }
+                    for (int b = bin(centre + lo) - 1, b1 = bin(centre + hi) + 1; b <= b1; b++) {
+                        int i = Math.floorMod(b, BINS);
+                        slope[i] = Math.max(slope[i], s);
+                    }
+                }
+            }
+        }
+
+        private static int bin(double turn) {
+            return (int) Math.floor(turn * (BINS / 4.0));
+        }
+
+        /** A stand-in for the direction's angle that grows with it, from 0 to 4 for a full turn, without atan2. */
+        private static double turn(double x, double z) {
+            double s = Math.abs(x) + Math.abs(z);
+            if (s == 0) return 0;
+            double p = z / s;
+            return x >= 0 ? (z >= 0 ? p : 4 + p) : 2 - p;
+        }
+
+        /** Whether a ray from the point along unit vector d, from distance t0 on, passes over everything. */
+        boolean clear(double dx, double dy, double dz, double t0) {
+            double dh = Math.sqrt(dx * dx + dz * dz);
+            if (dh < 1e-9 || t0 * dh < near) return false;
+            return dy / dh > slope[Math.floorMod(bin(turn(dx, dz)), BINS)] + 1e-9;
+        }
+    }
+
     /** Where a ray hits a block, and the water it went through first (if any). */
     static final class Hit {
         double t;
@@ -359,6 +432,8 @@ final class LodTerrain {
     boolean trace(double ox, double oy, double oz, double dx, double dy, double dz, double t0, double t1, Hit hit) {
         hit.water = false;
         hit.deep = false;
+        // Rising, the ray can't hit anything once it's above the highest column.
+        if (dy > 0) t1 = Math.min(t1, (maxTop + 2 - oy) / dy);
         double t = t0;
         int lvl = MAX_LEVEL;
         int lastAxis = -1;

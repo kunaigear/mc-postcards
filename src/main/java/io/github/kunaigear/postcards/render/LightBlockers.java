@@ -25,11 +25,81 @@ final class LightBlockers {
     private final int minSection, maxSection;
     private long lastKey = Long.MIN_VALUE;
     private byte[] last;
+    /** See {@link #aim}: a square of chunks from (originCx, originCz), and the reach boxes' highest blockers. */
+    private int originCx, originCz, size, stepX, stepZ;
+    private int[][] reach;
 
     LightBlockers(Level level) {
         chunks = LoadedChunks.of(level);
         minSection = level.getMinSectionY();
         maxSection = level.getMaxSectionY();
+    }
+
+    /**
+     * Prepares {@link #reachTop} for rays heading (dx, dz) horizontally, from chunks within {@code radius} of chunk
+     * (cx, cz), that take at most {@code maxSteps} steps.
+     */
+    void aim(double dx, double dz, int maxSteps, int cx, int cz, int radius) {
+        stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+        stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+        originCx = cx - radius;
+        originCz = cz - radius;
+        size = 2 * radius + 1;
+        // Highest block that may stop light in each chunk, to the top of its section; unknown outside the square.
+        int[] top = new int[size * size];
+        for (int z = 0; z < size; z++) {
+            for (int x = 0; x < size; x++) top[z * size + x] = columnTop(originCx + x, originCz + z);
+        }
+        // reach[r]: the highest of those in the box of r chunks towards the light from each chunk.
+        reach = new int[(maxSteps >> 4) + 2][];
+        reach[0] = top;
+        int[] row = top;
+        for (int r = 1; r < reach.length; r++) {
+            int[] nextRow = new int[size * size], box = new int[size * size];
+            for (int z = 0; z < size; z++) {
+                for (int x = 0; x < size; x++) {
+                    int i = z * size + x;
+                    nextRow[i] = Math.max(row[i], at(top, x + r * stepX, z));
+                }
+            }
+            for (int z = 0; z < size; z++) {
+                for (int x = 0; x < size; x++) {
+                    int m = Integer.MIN_VALUE;
+                    for (int k = 0; k <= (stepZ == 0 ? 0 : r); k++) m = Math.max(m, at(nextRow, x, z + k * stepZ));
+                    box[z * size + x] = m;
+                }
+            }
+            reach[r] = box;
+            row = nextRow;
+        }
+    }
+
+    /**
+     * The highest a block that stops light can be anywhere a ray towards the light from block column (x, z) gets
+     * in {@code steps} more voxel steps. {@link Integer#MAX_VALUE} where that isn't known.
+     */
+    int reachTop(int x, int z, int steps) {
+        int gx = (x >> 4) - originCx, gz = (z >> 4) - originCz;
+        if (reach == null || gx < 0 || gz < 0 || gx >= size || gz >= size) return Integer.MAX_VALUE;
+        // Each step moves one block along one axis, so the ray stays within this many chunks towards the light.
+        int r = Math.max(Math.abs(((x + steps * stepX) >> 4) - (x >> 4)), Math.abs(((z + steps * stepZ) >> 4) - (z >> 4)));
+        return r < reach.length ? reach[r][gz * size + gx] : Integer.MAX_VALUE;
+    }
+
+    private int at(int[] grid, int x, int z) {
+        return x < 0 || z < 0 || x >= size || z >= size ? Integer.MAX_VALUE : grid[z * size + x];
+    }
+
+    private int columnTop(int cx, int cz) {
+        ChunkAccess chunk = chunks.get(ChunkPos.pack(cx, cz));
+        if (chunk == null) return Integer.MIN_VALUE;
+        for (int i = chunk.getSectionsCount() - 1; i >= 0; i--) {
+            int sy = chunk.getSectionYFromSectionIndex(i);
+            if (sy < minSection || sy > maxSection) continue;
+            LevelChunkSection section = chunk.getSection(i);
+            if (!section.hasOnlyAir() && section.maybeHas(state -> kind(state) != CLEAR)) return SectionPos.sectionToBlockCoord(sy) + 15;
+        }
+        return Integer.MIN_VALUE;
     }
 
     static byte kind(BlockState state) {

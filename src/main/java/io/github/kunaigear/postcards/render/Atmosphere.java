@@ -70,13 +70,13 @@ final class Atmosphere {
             // Beyond the loaded world: distant land hidden in haze. Use the sky just above the horizon (right at
             // the horizon the air path is so long that it turns grey), slightly darker further down.
             below = Math.min(1, Math.max(0, -dy) * 3);
-            double hl = Math.hypot(dx, dz);
+            double hl = Math.sqrt(dx * dx + dz * dz);
             double s = hl > 1e-6 ? Math.sqrt(1 - HAZE_ELEVATION * HAZE_ELEVATION) / hl : 0;
             dx *= s; dz *= s; dy = HAZE_ELEVATION;
         }
         out[0] = NIGHT_SKY[0]; out[1] = NIGHT_SKY[1]; out[2] = NIGHT_SKY[2];
-        double hl = Math.hypot(dx, dz);
-        double el = Math.asin(Math.clamp(dy, -1, 1));
+        double hl = Math.sqrt(dx * dx + dz * dz);
+        double el = Math.PI / 2 - acos(Math.clamp(dy, -1, 1));
         double u = Math.signum(el) * Math.sqrt(Math.abs(el) / (Math.PI / 2));
         double jf = (u + 1) * 0.5 * (EL - 1);
         if (sunTable != null) add(sunTable, azimuth(dx, dz, hl, sunHx, sunHz), jf, out);
@@ -110,7 +110,19 @@ final class Atmosphere {
 
     private static double azimuth(double dx, double dz, double hl, double hx, double hz) {
         if (hl < 1e-6) return 0;
-        return Math.acos(Math.clamp((dx * hx + dz * hz) / hl, -1, 1)) / Math.PI * (AZ - 1);
+        return acos(Math.clamp((dx * hx + dz * hz) / hl, -1, 1)) / Math.PI * (AZ - 1);
+    }
+
+    /**
+     * Arc cosine within 3e-8 (Abramowitz and Stegun 4.4.46), several times faster than {@link Math#acos}: the sky's
+     * table is looked up for every pixel, and its cells are degrees wide.
+     */
+    static double acos(double x) {
+        double a = Math.abs(x);
+        double p = ((((((-0.0012624911 * a + 0.0066700901) * a - 0.0170881256) * a + 0.0308918810) * a - 0.0501743046) * a
+                + 0.0889789874) * a - 0.2145988016) * a + 1.5707963050;
+        double r = Math.sqrt(1 - a) * p;
+        return x >= 0 ? r : Math.PI - r;
     }
 
     private static void add(float[] table, double af, double jf, double[] out) {
