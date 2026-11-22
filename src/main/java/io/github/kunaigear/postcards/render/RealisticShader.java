@@ -186,6 +186,7 @@ final class RealisticShader {
 
         // Clouds behind everything that isn't solid near terrain, at half resolution (they're soft anyway).
         sky.prepareClouds(rays, w, h, dist, bgMask, fadeEnd * 0.55);
+        sky.prepareHaze(rays, w, h);
 
         // Pass 3: lighting.
         float[] hr = new float[n], hg = new float[n], hb = new float[n];
@@ -418,11 +419,10 @@ final class RealisticShader {
     private static void applyHaze(int x, int y, double[] c, double[] d, double surfDist, Vector3d cam, Sky sky,
                                   PostcardsConfig.RealisticSettings st, double overcast, double fadeEnd, double[] haze) {
         double py = cam.y + d[1] * surfDist;
-        double height = Math.exp(-Math.max(0, (py + cam.y) * 0.5 - 64) / 140);
+        double height = EXP_NEG.at(Math.max(0, (py + cam.y) * 0.5 - 64) / 140);
         double density = st.haze / 2200.0 * (1 + 3 * overcast) * height;
-        double fogAmt = 1 - Math.exp(-surfDist * density);
-        double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
-        sky.radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, haze);
+        double fogAmt = 1 - EXP_NEG.at(surfDist * density);
+        sky.haze(x, y, haze);
         for (int k = 0; k < 3; k++) c[k] += (haze[k] - c[k]) * fogAmt;
         double border = smoothstep(fadeEnd * 0.55, fadeEnd * 0.99, surfDist);
         if (border > 0) {
@@ -861,6 +861,7 @@ final class RealisticShader {
     private static short[] backgroundSamples(double[] depth, int w, int h, int fbW, int scale) {
         short[] mask = new short[w * h];
         for (int y = 0; y < h; y++) {
+            Throttle.checkpoint();
             int fbY = (h - 1 - y) * scale;
             for (int x = 0; x < w; x++) {
                 int m = 0;
@@ -1516,6 +1517,44 @@ final class RealisticShader {
                 for (int k = 0; k < 4; k++) out[k] += row[a * 4 + k] * wt;
             }
         }
+        /** The light of the haze in front of the picture, at the corners of cells of HAZE_CELL pixels (r, g, b). */
+        private static final int HAZE_CELL = 8;
+        private float[] hazeLight;
+        private int hazeW;
+
+        /**
+         * The haze's light only depends on the view direction, which changes slowly across the picture: work it out
+         * for a grid over it, for {@link #haze} to interpolate.
+         */
+        void prepareHaze(ViewRays rays, int w, int h) {
+            hazeW = w / HAZE_CELL + 2;
+            int rows = h / HAZE_CELL + 2;
+            hazeLight = new float[hazeW * rows * 3];
+            double[] d = new double[3], c = new double[3];
+            for (int gy = 0; gy < rows; gy++) {
+                Throttle.checkpoint();
+                for (int gx = 0; gx < hazeW; gx++) {
+                    rays.through((gx * HAZE_CELL + 0.5) / w * 2 - 1, 1 - (gy * HAZE_CELL + 0.5) / h * 2, d);
+                    double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
+                    radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, c);
+                    int o = (gy * hazeW + gx) * 3;
+                    hazeLight[o] = (float) c[0]; hazeLight[o + 1] = (float) c[1]; hazeLight[o + 2] = (float) c[2];
+                }
+            }
+        }
+
+        /** The haze's light in front of pixel (x, y). */
+        void haze(int x, int y, double[] out) {
+            int gx = x / HAZE_CELL, gy = y / HAZE_CELL;
+            double tx = (x % HAZE_CELL) * (1.0 / HAZE_CELL), ty = (y % HAZE_CELL) * (1.0 / HAZE_CELL);
+            int o = (gy * hazeW + gx) * 3, o2 = o + hazeW * 3;
+            float[] l = hazeLight;
+            for (int k = 0; k < 3; k++) {
+                double top = l[o + k] + (l[o + 3 + k] - l[o + k]) * tx, bottom = l[o2 + k] + (l[o2 + 3 + k] - l[o2 + k]) * tx;
+                out[k] = top + (bottom - top) * ty;
+            }
+        }
+
         /** Clouds over the picture in cells of cloudCell pixels: light (r, g, b) and what's left of the sky behind (a). */
         private float[] cloudLight;
         private int cloudW, cloudH, cloudCell = 2;
