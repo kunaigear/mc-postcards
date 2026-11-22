@@ -3,6 +3,7 @@ package io.github.kunaigear.postcards.render;
 import io.github.kunaigear.postcards.config.PostcardsConfig;
 import io.github.kunaigear.postcards.obscura.color.BlockColors;
 import io.github.kunaigear.postcards.obscura.renderer.ChunkMeshCache;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
@@ -45,6 +46,25 @@ final class RealisticShader {
     /** Reach (blocks) and samples of the screen-space ambient occlusion. */
     private static final double AO_RADIUS = 3.5;
     private static final int AO_SAMPLES = 8;
+    /**
+     * The sample spiral, with a different rotation for each pixel of a 4x4 tile (the blur averages them): for each
+     * rotation and sample, the direction, and each sample's distance as a fraction of the radius.
+     */
+    private static final double[] AO_SPIRAL_COS = new double[16 * AO_SAMPLES], AO_SPIRAL_SIN = new double[16 * AO_SAMPLES],
+            AO_SPIRAL_R = new double[AO_SAMPLES];
+    static {
+        for (int tile = 0; tile < 16; tile++) {
+            double rot = tile * (Math.PI * 2 / 16);
+            for (int k = 0; k < AO_SAMPLES; k++) {
+                double a = rot + k * 2.399963;
+                AO_SPIRAL_COS[tile * AO_SAMPLES + k] = Math.cos(a);
+                AO_SPIRAL_SIN[tile * AO_SAMPLES + k] = Math.sin(a);
+            }
+        }
+        for (int k = 0; k < AO_SAMPLES; k++) AO_SPIRAL_R[k] = Math.sqrt((k + 0.5) / AO_SAMPLES);
+    }
+    /** exp(-x), for the weights of the depth-aware blurs. */
+    private static final Curve EXP_NEG = new Curve(8192, 40, x -> Math.exp(-x));
     /** Light that gets through one leaf block. */
     private static final double LEAF_TRANSMITTANCE = 0.5;
     /** The layer of cumulus clouds, in blocks above sea level. */
@@ -92,6 +112,8 @@ final class RealisticShader {
         double fadeEnd = lod != null ? lodFar : renderDistance;
         double lodStart = renderDistance * 0.75;
         LodTerrain.Hit lodHit = new LodTerrain.Hit(), shadowHit = new LodTerrain.Hit();
+        Reference2IntOpenHashMap<BlockState> materials = new Reference2IntOpenHashMap<>();
+        LodTerrain.Horizon horizon = lod != null ? lod.horizon(cam.x, cam.y, cam.z, lodStart * 0.7) : null;
 
         // The light that casts shadows: the sun by day, the moon by night.
         boolean sunLight = atm.sy > 0 || atm.sy > atm.my;
@@ -103,6 +125,7 @@ final class RealisticShader {
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         int maxY = LoadedChunks.highestBlock(level);
         LightBlockers blockers = new LightBlockers(level);
+        blockers.aim(lx, lz, MAX_SHADOW_STEPS, Mth.floor(cam.x) >> 4, Mth.floor(cam.z) >> 4, (int) Math.ceil(renderDistance / 16) + 1);
 
         // Pass 1: positions and shadows for every opaque pixel.
         float[] dist = new float[n], shadow = new float[n], vdx = new float[n], vdy = new float[n], vdz = new float[n];
@@ -135,12 +158,17 @@ final class RealisticShader {
                 double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
                 if (nx * vdx[i] + ny * vdy[i] + nz * vdz[i] > 0) { nx = -nx; ny = -ny; nz = -nz; }
                 BlockState state = blocks.getBlockState(cursor.set(Mth.floor(tmp.x - nx * 0.02), Mth.floor(tmp.y - ny * 0.02), Mth.floor(tmp.z - nz * 0.02)));
-                if (state.isAir()) state = leavesAround(blocks, cursor, tmp.x, tmp.y, tmp.z, state);
-                if (state != lastState) { lastState = state; lastMat = material(state); }
-                mat[i] = (byte) lastMat;
+                int m;
+                if (state.isAir()) {
+                    m = leavesAround(blockers, tmp.x, tmp.y, tmp.z) ? LEAVES : SOLID;
+                } else {
+                    if (state != lastState) { lastState = state; lastMat = material(state); }
+                    m = lastMat;
+                }
+                mat[i] = (byte) m;
                 if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
                 double ndl = nx * lx + ny * ly + nz * lz;
-                if (ndl <= 0 && lastMat == SOLID) continue;
+                if (ndl <= 0 && m == SOLID) continue;
                 shadow[i] = (float) transmittanceToLight(blockers, tmp.x + nx * 0.03, tmp.y + ny * 0.03, tmp.z + nz * 0.03, lx, ly, lz, maxY);
             }
         }
@@ -169,7 +197,7 @@ final class RealisticShader {
         Reflections ssr = new Reflections(f, w, h, hr, hg, hb, dist);
         for (int y = 0; y < h; y++) {
             Throttle.checkpoint();
-            ssr.row = y;
+            ssr.startRow(y);
             int fbYBase = (h - 1 - y) * scale;
             for (int x = 0; x < w; x++) {
                 int i = y * w + x;
@@ -205,10 +233,10 @@ final class RealisticShader {
                                 double ex = tmp.x - cam.x, ey = tmp.y - cam.y, ez = tmp.z - cam.z, el = Math.sqrt(ex * ex + ey * ey + ez * ez);
                                 sd[0] = ex / el; sd[1] = ey / el; sd[2] = ez / el;
                                 traced++;
-                                if ((sd[1] <= 0 || cam.y <= lod.maxTop + 1)
+                                if ((sd[1] <= 0 || cam.y <= lod.maxTop + 1) && !horizon.clear(sd[0], sd[1], sd[2], lodStart)
                                         && lod.trace(cam.x, cam.y, cam.z, sd[0], sd[1], sd[2], lodStart, lodFar, lodHit)) {
                                     msum += shadeLod(x, y, lod, lodHit, shadowHit, sd, cam, atm, sky, st, lx, ly, lz, lightIrr, lightUp,
-                                            overcast, fadeEnd, sampleAngle, ssr, amb, haze, scratch, tint, lodAlb, c2);
+                                            overcast, fadeEnd, sampleAngle, ssr, amb, haze, scratch, tint, lodAlb, materials, c2);
                                     dsum += lodHit.water ? lodHit.waterT : lodHit.t;
                                     hits++;
                                 } else {
@@ -263,14 +291,14 @@ final class RealisticShader {
                 if (opaque) {
                     double lco = gb.coLight[i];
                     int alb = gb.albedo[i];
-                    double ar, ag, ab;
                     if (lco > 0.12 && !translucent) {
-                        ar = Math.clamp(pr / lco, 0, 1); ag = Math.clamp(pg / lco, 0, 1); ab = Math.clamp(pb / lco, 0, 1);
+                        surfAlb[0] = toLinear(Math.clamp(pr / lco, 0, 1));
+                        surfAlb[1] = toLinear(Math.clamp(pg / lco, 0, 1));
+                        surfAlb[2] = toLinear(Math.clamp(pb / lco, 0, 1));
                     } else {
-                        ar = ((alb >> 16) & 255) / 255.0; ag = ((alb >> 8) & 255) / 255.0; ab = (alb & 255) / 255.0;
+                        surfAlb[0] = LINEAR_8[(alb >> 16) & 255]; surfAlb[1] = LINEAR_8[(alb >> 8) & 255]; surfAlb[2] = LINEAR_8[alb & 255];
                     }
                     double ox = cam.x + d[0] * dist[i], oy = cam.y + d[1] * dist[i], oz = cam.z + d[2] * dist[i];
-                    surfAlb[0] = toLinear(ar); surfAlb[1] = toLinear(ag); surfAlb[2] = toLinear(ab);
                     double cavity = 1;
                     if ((texels.footprint(gb.normal[i], d, dist[i]) > 1 || mat[i] == LEAVES) && texels.locate(ox, oy, oz)) {
                         texels.filter(surfAlb);
@@ -395,7 +423,7 @@ final class RealisticShader {
         double height = Math.exp(-Math.max(0, (py + cam.y) * 0.5 - 64) / 140);
         double density = st.haze / 2200.0 * (1 + 3 * overcast) * height;
         double fogAmt = 1 - Math.exp(-surfDist * density);
-        double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.hypot(d[0], d[2]);
+        double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
         sky.radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, haze);
         for (int k = 0; k < 3; k++) c[k] += (haze[k] - c[k]) * fogAmt;
         double border = smoothstep(fadeEnd * 0.55, fadeEnd * 0.99, surfDist);
@@ -415,27 +443,27 @@ final class RealisticShader {
                                    Atmosphere atm, Sky sky, PostcardsConfig.RealisticSettings st, double lx, double ly,
                                    double lz, double[] lightIrr, double lightUp, double overcast, double fadeEnd,
                                    double sampleAngle, Reflections ssr, double[] amb, double[] haze, double[] behind,
-                                   double[] tint, double[] alb, double[] out) {
+                                   double[] tint, double[] alb, Reference2IntOpenHashMap<BlockState> materials, double[] out) {
         double t = hit.t;
         behind[0] = behind[1] = behind[2] = 0;
         if (!hit.deep) {
             double px = cam.x + d[0] * t, py = cam.y + d[1] * t, pz = cam.z + d[2] * t;
             net.minecraft.world.level.biome.Biome biome = lod.biomeAt(hit.x, hit.y, hit.z);
             int tc = biome != null ? LodBlocks.tintColor(hit.baked, biome, hit.x, hit.z) : 0xFFFFFF;
-            tint[0] = toLinear(((tc >> 16) & 255) / 255.0); tint[1] = toLinear(((tc >> 8) & 255) / 255.0); tint[2] = toLinear((tc & 255) / 255.0);
+            tint[0] = LINEAR_8[(tc >> 16) & 255]; tint[1] = LINEAR_8[(tc >> 8) & 255]; tint[2] = LINEAR_8[tc & 255];
             double cosI = Math.max(0.15, Math.abs(d[0] * hit.nx + d[1] * hit.ny + d[2] * hit.nz));
             double mip = Math.log(Math.max(1e-6, t * sampleAngle * LodBlocks.RES / cosI)) / Math.log(2);
             LodBlocks.sample(hit.baked, hit.face, hit.a, hit.b, mip, tint, alb);
-            double skyL = lod.skyAt(hit.fx, hit.fy, hit.fz) / 15.0, blockL = lod.blockLightAt(hit.fx, hit.fy, hit.fz) / 15.0;
+            int skyL = lod.skyAt(hit.fx, hit.fy, hit.fz), blockL = lod.blockLightAt(hit.fx, hit.fy, hit.fz);
             double ao = lod.ambientOcclusion(hit);
-            int material = material(hit.state);
+            int material = materials.computeIfAbsent(hit.state, RealisticShader::material);
             double ndl = hit.nx * lx + hit.ny * ly + hit.nz * lz;
             double shadow = 0;
-            if (lightUp > 0 && skyL > 0.01 && (ndl > 0 || material != SOLID)) {
+            if (lightUp > 0 && skyL > 0 && (ndl > 0 || material != SOLID)) {
                 boolean blocked = lod.trace(px + hit.nx * 0.01, py + hit.ny * 0.01, pz + hit.nz * 0.01, lx, ly, lz, 0.01, 400, shadowHit);
                 shadow = blocked && !shadowHit.deep ? 0 : 1;
             }
-            lightSurface(d, hit.nx, hit.ny, hit.nz, alb[0], alb[1], alb[2], skyL, blockL, ao, shadow, material,
+            lightSurface(d, hit.nx, hit.ny, hit.nz, alb[0], alb[1], alb[2], skyL / 15.0, LIGHT_15.skyVis[skyL], LIGHT_15.torch[blockL], ao, shadow, material,
                     hit.state.getLightEmission() / 15.0, hit.water, px, py, pz, atm, sky, st, lightIrr, lx, ly, lz, lightUp, amb, behind);
         }
         double dist = t;
@@ -467,26 +495,27 @@ final class RealisticShader {
         int lp = gb.light[i];
         double nx = n[0], ny = n[1], nz = n[2];
         // Minecraft's corner shading and the screen-space occlusion both darken corners: keep the darker, not both.
-        double skyL = GBuffer.sky(lp), blockL = GBuffer.block(lp), ao = Math.min(GBuffer.ao(lp), occlusion);
+        double ao = Math.min(GBuffer.ao(lp), occlusion);
         BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
-        lightSurface(d, nx, ny, nz, ar, ag, ab, skyL, blockL, ao, shadow, material, state.getLightEmission() / 15.0,
+        lightSurface(d, nx, ny, nz, ar, ag, ab, GBuffer.sky(lp), LIGHT_255.skyVis[lp & 255], LIGHT_255.torch[(lp >> 8) & 255], ao, shadow,
+                material, state.getLightEmission() / 15.0,
                 covered, ox, oy, oz, atm, sky, st, lightIrr, lx, ly, lz, lightUp, amb, out);
     }
 
     /**
      * The lighting shared by near and distant terrain: sky light from the sky's colour (weakened in shade and in
      * corners), sunlight or moonlight with shadows (and through leaves), warm block light, a light floor, and glow
-     * for light sources. Albedo is linear; {@code ao} is 0-1 corner brightness.
+     * for light sources. Albedo is linear; {@code ao} is 0-1 corner brightness; {@code skyVis} and {@code torch}
+     * from {@link Light}.
      */
     private static void lightSurface(double[] d, double nx, double ny, double nz, double ar, double ag, double ab,
-                                     double skyL, double blockL, double aoRaw, double shadow, int material,
+                                     double skyL, double skyVis, double torch, double aoRaw, double shadow, int material,
                                      double emission, boolean covered, double ox, double oy, double oz, Atmosphere atm,
                                      Sky sky, PostcardsConfig.RealisticSettings st, double[] lightIrr, double lx,
                                      double ly, double lz, double lightUp, double[] amb, double[] out) {
         // Grass and flowers are crossed quads facing every way: light them like the ground they grow on.
         if (material == PLANT) { nx = 0; ny = 1; nz = 0; }
         double ao = Math.pow(Math.clamp(aoRaw, 0, 1), 2.0);
-        double skyVis = Math.pow(skyL, 2.4) * SHADE;
         atm.ambient(nx, ny, nz, amb);
         double ndl = nx * lx + ny * ly + nz * lz;
         double lit = lightUp * (skyL > 0.01 ? sky.cloudShadow(ox, oy, oz) : 0), sun = shadow * lit;
@@ -505,7 +534,6 @@ final class RealisticShader {
             }
         }
         double lum = Math.max(1e-4, 0.2126 * ar + 0.7152 * ag + 0.0722 * ab);
-        double torch = 2.2 * Math.pow(blockL, 3.2);
         double floor = Math.PI * (st.minLight + 0.1 * sky.dimensionLight);
         // Light sources glow (and bloom), less so seen through water or glass.
         double glow = emission > 0 ? (covered ? 0.15 : 0.7) * emission * emission : 0;
@@ -515,7 +543,7 @@ final class RealisticShader {
             // What comes through leaves has been coloured by them on the way: more saturated than what they reflect,
             // and the colour they let through (green) gets deeper into a canopy than the light that reaches it directly.
             double tint = Math.min(2, Math.sqrt(alb[k] / lum));
-            double e = amb[k] * skyVis * ao + lightIrr[k] * (direct + through * tint * Math.pow(shadow, 1 - 0.6 * Math.min(1, tint)))
+            double e = amb[k] * skyVis * ao + lightIrr[k] * (direct + (through > 0 ? through * tint * Math.pow(shadow, 1 - 0.6 * Math.min(1, tint)) : 0))
                     + TORCH[k] * torch * ao + FLOOR_TINT[k] * floor * ao;
             out[k] = alb[k] / Math.PI * e + alb[k] * glow + lightIrr[k] * sheen;
         }
@@ -568,7 +596,7 @@ final class RealisticShader {
         atm.ambient(0, 1, 0, up);
 
         int ta = tintArgb;
-        double tr = toLinear(((ta >> 16) & 255) / 255.0), tg = toLinear(((ta >> 8) & 255) / 255.0), tb = toLinear((ta & 255) / 255.0);
+        double tr = LINEAR_8[(ta >> 16) & 255], tg = LINEAR_8[(ta >> 8) & 255], tb = LINEAR_8[ta & 255];
         double sunUp = Math.max(0, atm.sy), moonUp = Math.max(0, atm.my);
         double[] scatter = new double[3], tint = {tr, tg, tb};
         for (int k = 0; k < 3; k++) {
@@ -593,7 +621,7 @@ final class RealisticShader {
         double[] amb = new double[3];
         atm.ambient(GBuffer.nx(np), GBuffer.ny(np), GBuffer.nz(np), amb);
         double skyVis = Math.pow(GBuffer.sky(gb.tLight[i]), 2);
-        double[] alb = {toLinear(((ta >> 16) & 255) / 255.0), toLinear(((ta >> 8) & 255) / 255.0), toLinear((ta & 255) / 255.0)};
+        double[] alb = {LINEAR_8[(ta >> 16) & 255], LINEAR_8[(ta >> 8) & 255], LINEAR_8[ta & 255]};
         for (int k = 0; k < 3; k++) {
             double lit = alb[k] / Math.PI * (amb[k] * skyVis + atm.sunIrradiance[k] * Math.max(0, atm.sy) * skyVis);
             out[k] = behind[k] * (1 - a) + lit * a;
@@ -686,7 +714,7 @@ final class RealisticShader {
                 tintPos = pos.asLong();
                 ChunkAccess chunk = blocks.getChunkAt(pos);
                 int tc = chunk != null ? BlockColors.get(chunk, state, pos) : -1;
-                tint[0] = toLinear(((tc >> 16) & 255) / 255.0); tint[1] = toLinear(((tc >> 8) & 255) / 255.0); tint[2] = toLinear((tc & 255) / 255.0);
+                tint[0] = LINEAR_8[(tc >> 16) & 255]; tint[1] = LINEAR_8[(tc >> 8) & 255]; tint[2] = LINEAR_8[tc & 255];
             }
             LodBlocks.sample(baked, face, a, b, Math.log(footprint) / Math.log(2), baked.tint == LodBlocks.Tint.NONE ? white : tint, avg);
             if (avg[0] + avg[1] + avg[2] <= 0) return;
@@ -726,7 +754,16 @@ final class RealisticShader {
         private final int w, h;
         private final double fx, fy, fz;
         /** Rows before this one are shaded. */
-        int row;
+        private int row;
+        /**
+         * The nearest distance in the shaded rows of each tile of TILE x TILE pixels: a step nearer than that is in
+         * front of every surface there, which is found without reading the large dist array.
+         */
+        private static final int TILE = 16;
+        private final int tilesX;
+        private final float[] nearest;
+        /** The pixel of the last {@link #project}. */
+        private int px, py;
 
         Reflections(SimpleShader.Frame f, int w, int h, float[] r, float[] g, float[] b, float[] dist) {
             this.viewProjection = new Matrix4d(f.inverseViewProjection()).invert();
@@ -736,6 +773,21 @@ final class RealisticShader {
             // The view direction, to stop at points behind the camera.
             Vector3d centre = f.inverseViewProjection().transformProject(new Vector3d(0, 0, 1)).sub(cam).normalize();
             fx = centre.x; fy = centre.y; fz = centre.z;
+            tilesX = (w + TILE - 1) / TILE;
+            nearest = new float[tilesX * ((h + TILE - 1) / TILE)];
+            java.util.Arrays.fill(nearest, Float.POSITIVE_INFINITY);
+        }
+
+        /** Rows before {@code y} are shaded and keep their distances from now on. */
+        void startRow(int y) {
+            if (y > 0) {
+                int prev = y - 1, tiles = prev / TILE * tilesX;
+                for (int x = 0; x < w; x++) {
+                    int t = tiles + x / TILE;
+                    nearest[t] = Math.min(nearest[t], dist[prev * w + x]);
+                }
+            }
+            row = y;
         }
 
         /** Returns how much of the reflection was found (0-1, fading towards the picture's edges) and its colour. */
@@ -748,9 +800,10 @@ final class RealisticShader {
                 int j = project(ox + dx * t, oy + dy * t, oz + dz * t);
                 if (j == -1) return 0;
                 if (j == -2) continue;
+                double rd = q.length();
+                if (rd < nearest[py / TILE * tilesX + px / TILE]) continue;
                 double sd = dist[j];
                 if (!Double.isFinite(sd)) continue;
-                double rd = q.length();
                 if (rd < sd) continue;
                 if (rd - sd > Math.max(1.5, sd * 0.04) + dt * 1.5) continue; // passed behind something
                 // Narrow down where the ray meets the surface.
@@ -778,38 +831,51 @@ final class RealisticShader {
             if (q.x * fx + q.y * fy + q.z * fz < 0.05) return -1;
             viewProjection.transformProject(x, y, z, p);
             if (p.x < -1 || p.x >= 1 || p.y < -1 || p.y >= 1) return -1;
-            int px = (int) ((p.x + 1) * 0.5 * w), py = h - 1 - (int) ((p.y + 1) * 0.5 * h);
+            // Just below 1, p + 1 can round up to 2.
+            px = Math.min(w - 1, (int) ((p.x + 1) * 0.5 * w));
+            py = h - 1 - Math.min(h - 1, (int) ((p.y + 1) * 0.5 * h));
             if (py >= row) return -2;
             return py * w + px;
         }
     }
 
     /**
-     * The leaf block next to a point in the air that it's nearest to, if there's one it could stick out of
-     * ({@link BushyLeaves}), otherwise {@code air}. All 26 neighbours: the planes' corners cross block edges.
+     * Whether a point in the air is on a leaf block sticking out of its block ({@link BushyLeaves}): there's a leaf
+     * block among all 26 neighbours, since the planes' corners cross block edges.
      */
-    private static BlockState leavesAround(ChunkMeshCache.FastBlockGetter blocks, BlockPos.MutableBlockPos cursor,
-                                           double x, double y, double z, BlockState air) {
+    private static boolean leavesAround(LightBlockers blockers, double x, double y, double z) {
         int bx = Mth.floor(x), by = Mth.floor(y), bz = Mth.floor(z);
-        BlockState best = air;
-        double bestD = Double.POSITIVE_INFINITY;
         for (int dx = -1; dx <= 1; dx++) {
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dz = -1; dz <= 1; dz++) {
-                    if (dx == 0 && dy == 0 && dz == 0) continue;
-                    BlockState n = blocks.getBlockState(cursor.set(bx + dx, by + dy, bz + dz));
-                    if (!(n.getBlock() instanceof LeavesBlock)) continue;
-                    // Squared distance from the point to that block.
-                    double ex = Math.max(0, Math.max(bx + dx - x, x - (bx + dx + 1)));
-                    double ey = Math.max(0, Math.max(by + dy - y, y - (by + dy + 1)));
-                    double ez = Math.max(0, Math.max(bz + dz - z, z - (bz + dz + 1)));
-                    double d2 = ex * ex + ey * ey + ez * ez;
-                    if (d2 < bestD) { bestD = d2; best = n; }
+                    if ((dx != 0 || dy != 0 || dz != 0) && blockers.at(bx + dx, by + dy, bz + dz) == LightBlockers.LEAVES) return true;
                 }
             }
         }
-        return best;
+        return false;
     }
+
+    /** sRGB 0-255 to linear. */
+    private static final double[] LINEAR_8 = new double[256];
+    static {
+        for (int i = 0; i < 256; i++) LINEAR_8[i] = toLinear(i / 255.0);
+    }
+
+    /** Sky and block light of {@link #lightSurface} for each light level, out of {@code levels - 1}. */
+    private record Light(double[] skyVis, double[] torch) {
+        static Light of(int levels) {
+            double[] skyVis = new double[levels], torch = new double[levels];
+            for (int i = 0; i < levels; i++) {
+                double v = i / (double) (levels - 1);
+                skyVis[i] = Math.pow(v, 2.4) * SHADE;
+                torch[i] = 2.2 * Math.pow(v, 3.2);
+            }
+            return new Light(skyVis, torch);
+        }
+    }
+
+    /** The G-buffer's 8-bit light and the distant terrain's saved light levels. */
+    private static final Light LIGHT_255 = Light.of(256), LIGHT_15 = Light.of(16);
 
     /** How a surface is lit: solid, leaves (and vines, which keep their normal), or plants (lit with an up normal). */
     private static final int SOLID = 0, LEAVES = 1, PLANT = 2;
@@ -838,11 +904,20 @@ final class RealisticShader {
         double tMaxY = dy == 0 ? Double.POSITIVE_INFINITY : ((dy > 0 ? y + 1 - oy : oy - y) * tDeltaY);
         double tMaxZ = dz == 0 ? Double.POSITIVE_INFINITY : ((dz > 0 ? z + 1 - oz : oz - z) * tDeltaZ);
         double t = blockers.at(x, y, z) == LightBlockers.LEAVES ? LEAF_TRANSMITTANCE : 1;
+        // Rising towards the light, a ray above everything it can still reach meets nothing more.
+        boolean up = dy > 0;
+        int cx = x >> 4, cz = z >> 4, reachTop = up ? blockers.reachTop(x, z, MAX_SHADOW_STEPS) : Integer.MAX_VALUE;
         for (int i = 0; i < MAX_SHADOW_STEPS; i++) {
             if (tMaxX < tMaxY && tMaxX < tMaxZ) { x += stepX; tMaxX += tDeltaX; }
             else if (tMaxY < tMaxZ) { y += stepY; tMaxY += tDeltaY; }
             else { z += stepZ; tMaxZ += tDeltaZ; }
             if (y > maxY) return t;
+            if (up && ((x >> 4) != cx || (z >> 4) != cz)) {
+                cx = x >> 4;
+                cz = z >> 4;
+                reachTop = blockers.reachTop(x, z, MAX_SHADOW_STEPS - 1 - i);
+            }
+            if (y > reachTop) return t;
             byte kind = blockers.at(x, y, z);
             if (kind == LightBlockers.LEAVES) {
                 t *= LEAF_TRANSMITTANCE;
@@ -886,12 +961,11 @@ final class RealisticShader {
                 int j = y * hw + x;
                 if (!Float.isFinite(hd[j])) { ao[j] = 1; continue; }
                 double radius = Math.clamp(AO_RADIUS / (hd[j] * pixelAngle * 2), 1.5, 40);
-                // A different rotation of the sample spiral for each pixel of a 4x4 tile; the blur averages them.
-                double rot = ((x & 3) * 4 + (y & 3)) * (Math.PI * 2 / 16);
+                int spiral = ((x & 3) * 4 + (y & 3)) * AO_SAMPLES;
                 double sum = 0;
                 for (int k = 0; k < AO_SAMPLES; k++) {
-                    double a = rot + k * 2.399963, rr = radius * Math.sqrt((k + 0.5) / AO_SAMPLES);
-                    int sx = x + (int) Math.round(Math.cos(a) * rr), sy = y + (int) Math.round(Math.sin(a) * rr);
+                    double rr = radius * AO_SPIRAL_R[k];
+                    int sx = x + (int) Math.round(AO_SPIRAL_COS[spiral + k] * rr), sy = y + (int) Math.round(AO_SPIRAL_SIN[spiral + k] * rr);
                     if (sx < 0 || sy < 0 || sx >= hw || sy >= hh) continue;
                     int s = sy * hw + sx;
                     if (!Float.isFinite(hd[s])) continue;
@@ -914,14 +988,21 @@ final class RealisticShader {
                 if (!Float.isFinite(d)) { out[i] = 1; continue; }
                 double fx = Math.clamp(x / 2.0, 0, hw - 1), fy = Math.clamp(y / 2.0, 0, hh - 1);
                 int x0 = (int) fx, y0 = (int) fy;
-                double sum = 0, wsum = 0;
+                // Open all around: the average is exactly 1.
+                boolean open = true;
+                for (int k = 0; k < 4 && open; k++) {
+                    int s = Math.min(hh - 1, y0 + (k >> 1)) * hw + Math.min(hw - 1, x0 + (k & 1));
+                    open = ao[s] == 1 || !Float.isFinite(hd[s]);
+                }
+                if (open) { out[i] = 1; continue; }
+                double sum = 0, wsum = 0, near = 1 / (0.03 * d + 0.05);
                 for (int k = 0; k < 4; k++) {
                     int xx = Math.min(hw - 1, x0 + (k & 1)), yy = Math.min(hh - 1, y0 + (k >> 1));
                     int s = yy * hw + xx;
                     if (!Float.isFinite(hd[s])) continue;
-                    double rel = (hd[s] - d) / (0.03 * d + 0.05);
+                    double rel = (hd[s] - d) * near;
                     double wt = ((k & 1) == 1 ? fx - x0 : 1 - (fx - x0)) * ((k >> 1) == 1 ? fy - y0 : 1 - (fy - y0)) + 1e-3;
-                    wt *= Math.exp(-rel * rel);
+                    wt *= EXP_NEG.at(rel * rel);
                     sum += ao[s] * wt;
                     wsum += wt;
                 }
@@ -931,9 +1012,14 @@ final class RealisticShader {
         return out;
     }
 
-    /** Separable blur that only mixes pixels at a similar distance, so shadows don't bleed across edges. */
+    /**
+     * Separable blur that only mixes pixels at a similar distance, so shadows don't bleed across edges. Writes the
+     * result back into {@code shadow}, which saves a picture-sized array.
+     */
     private static float[] softenShadows(float[] shadow, float[] dist, int w, int h, int r) {
-        float[] tmp = new float[shadow.length], out = new float[shadow.length];
+        float[] tmp = new float[shadow.length], out = shadow;
+        double[] tent = new double[2 * r + 1];
+        for (int k = -r; k <= r; k++) tent[k + r] = 1 - Math.abs(k) / (r + 1.0);
         for (int pass = 0; pass < 2; pass++) {
             float[] src = pass == 0 ? shadow : tmp, dst = pass == 0 ? tmp : out;
             for (int y = 0; y < h; y++) {
@@ -942,15 +1028,23 @@ final class RealisticShader {
                     int i = y * w + x;
                     float di = dist[i];
                     if (!Float.isFinite(di)) { dst[i] = src[i]; continue; }
-                    double sum = 0, wsum = 0;
+                    // Fully lit or fully shaded all around (most of the picture): the average is exactly that.
+                    float v = src[i];
+                    boolean same = v == 0 || v == 1;
+                    for (int k = -r; k <= r && same; k++) {
+                        int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                        if (xx >= 0 && yy >= 0 && xx < w && yy < h) same = src[yy * w + xx] == v;
+                    }
+                    if (same) { dst[i] = v; continue; }
+                    double sum = 0, wsum = 0, near = 1 / (0.03 * di + 0.05);
                     for (int k = -r; k <= r; k++) {
                         int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
                         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
                         int j = yy * w + xx;
                         float dj = dist[j];
                         if (!Float.isFinite(dj)) continue;
-                        double rel = (dj - di) / (0.03 * di + 0.05);
-                        double wt = Math.exp(-rel * rel) * (1 - Math.abs(k) / (r + 1.0));
+                        double rel = (dj - di) * near;
+                        double wt = EXP_NEG.at(rel * rel) * tent[k + r];
                         sum += src[j] * wt;
                         wsum += wt;
                     }
@@ -982,9 +1076,10 @@ final class RealisticShader {
         double exposure = Math.clamp(0.10 / Math.pow(avg, 0.85) / Math.pow(0.05, 0.15), 0.45, st.maxExposure);
         // Highlight protection: keep the brightest tenth of the picture (often the sky at sunset) out of the range
         // where the tone curve washes colours out to white.
-        exposure = Math.min(exposure, 0.8 / Math.max(percentile(r, g, b, 0.9), 1e-6));
+        double[] bright = percentiles(r, g, b, 0.9, 0.995);
+        exposure = Math.min(exposure, 0.8 / Math.max(bright[0], 1e-6));
         // ...and for small, very bright areas, such as the ground around torches at night.
-        exposure = Math.min(exposure, 3.2 / Math.max(percentile(r, g, b, 0.995), 1e-6)) * st.exposure;
+        exposure = Math.min(exposure, 3.2 / Math.max(bright[1], 1e-6)) * st.exposure;
         // How much of a night scene this is, for night vision below.
         double night = smoothstep(3.5, 12, exposure);
         io.github.kunaigear.postcards.Postcards.LOGGER.debug("Realistic shader: average luminance {}, exposure {}",
@@ -1000,7 +1095,7 @@ final class RealisticShader {
                     for (int yy = 0; yy < q; yy++) {
                         for (int xx = 0; xx < q; xx++) {
                             int i = Math.min(h - 1, y * q + yy) * w + Math.min(w - 1, x * q + xx);
-                            sum += Math.log(Math.max(1e-5, 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i]));
+                            sum += fastLog(Math.max(1e-5, 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i]));
                         }
                     }
                     local[y * bw + x] = (float) (sum / (q * q));
@@ -1037,6 +1132,9 @@ final class RealisticShader {
 
         double cx = w / 2.0, cy = h / 2.0, maxR = Math.sqrt(cx * cx + cy * cy);
         double[] c = new double[3];
+        AgX agx = new AgX(st.saturation, st.contrast);
+        // Darkening by the squared distance from the centre (1 = a corner).
+        Curve vignette = new Curve(4096, 1, d2 -> 1 - st.vignette * Math.pow(d2, 1.2));
         for (int y = 0; y < h; y++) {
             Throttle.checkpoint();
             for (int x = 0; x < w; x++) {
@@ -1047,7 +1145,7 @@ final class RealisticShader {
                 c[2] = b[i] * exposure + bb[bi] * st.bloom;
                 if (st.clarity > 0) {
                     double lum = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
-                    double f = Math.exp(Math.clamp((Math.log(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45));
+                    double f = CLARITY.at(Math.clamp((fastLog(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45) + 0.45);
                     c[0] *= f; c[1] *= f; c[2] *= f;
                 }
                 if (night > 0) {
@@ -1057,11 +1155,11 @@ final class RealisticShader {
                     c[1] += (lum * 0.92 - c[1]) * k;
                     c[2] += (lum * 1.35 - c[2]) * k;
                 }
-                AgX.apply(c, st.saturation, st.contrast);
+                agx.apply(c);
                 double dx = (x - cx) / maxR, dy = (y - cy) / maxR;
-                double v = 1 - st.vignette * Math.pow(Math.min(1, Math.sqrt(dx * dx + dy * dy)), 2.4);
+                double v = vignette.at(Math.min(1, dx * dx + dy * dy));
                 // From here on r, g, b hold the finished picture (sRGB, 0-1).
-                r[i] = (float) toSrgb(c[0] * v); g[i] = (float) toSrgb(c[1] * v); b[i] = (float) toSrgb(c[2] * v);
+                r[i] = (float) SRGB.at(c[0] * v); g[i] = (float) SRGB.at(c[1] * v); b[i] = (float) SRGB.at(c[2] * v);
             }
         }
         sharpen(px, r, g, b, w, h, st.sharpness);
@@ -1097,14 +1195,16 @@ final class RealisticShader {
         }
     }
 
-    /** Luminance below which the given fraction of (every 7th) pixel lies; the sun's disc is ignored. */
-    private static double percentile(float[] r, float[] g, float[] b, double fraction) {
+    /** Luminance below which each given fraction of (every 7th) pixel lies; the sun's disc is ignored. */
+    private static double[] percentiles(float[] r, float[] g, float[] b, double... fractions) {
         int m = (r.length + 6) / 7;
         double[] lum = new double[m];
         int k = 0;
         for (int i = 0; i < r.length; i += 7) lum[k++] = Math.min(0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i], 20);
         java.util.Arrays.sort(lum, 0, k);
-        return lum[Math.min(k - 1, (int) (k * fraction))];
+        double[] out = new double[fractions.length];
+        for (int j = 0; j < fractions.length; j++) out[j] = lum[Math.min(k - 1, (int) (k * fractions[j]))];
+        return out;
     }
 
     /** Log-average luminance of every 7th pixel (of {@code lum} where given, else of r, g, b), optionally masked. */
@@ -1163,6 +1263,48 @@ final class RealisticShader {
     static double toSrgb(double v) {
         v = Math.clamp(v, 0, 1);
         return v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+    }
+
+    private static final Curve SRGB = new Curve(16384, 1, RealisticShader::toSrgb);
+    /** The clarity factor, exp(x) for x from -0.45 to 0.45, shifted to start at 0. */
+    private static final Curve CLARITY = new Curve(4096, 0.9, x -> Math.exp(x - 0.45));
+    /** ln(1 + x) for x from 0 to 1, for {@link #fastLog}. */
+    private static final Curve LOG_MANTISSA = new Curve(8192, 1, Math::log1p);
+    private static final double LN2 = Math.log(2);
+
+    /** Natural logarithm of a positive normal number, within about 1e-8: the exponent plus a table for the rest. */
+    static double fastLog(double v) {
+        long bits = Double.doubleToRawLongBits(v);
+        int exponent = (int) (bits >>> 52) - 1023;
+        double mantissa = Double.longBitsToDouble(bits & 0x000FFFFFFFFFFFFFL | 0x3FF0000000000000L);
+        return exponent * LN2 + LOG_MANTISSA.at(mantissa - 1);
+    }
+
+    /**
+     * A function of 0 to {@code max} as a table, linearly interpolated, for the per-pixel curves of the finished
+     * picture: within about 1e-6 of the function, far below one step of 8-bit colour, at a fraction of the cost of
+     * {@link Math#pow}. Clamps to the ends.
+     */
+    static final class Curve {
+        /** As floats, so the tables of a pixel's curves stay in the cache together. */
+        private final float[] v;
+        private final double scale;
+        private final int last;
+
+        Curve(int steps, double max, java.util.function.DoubleUnaryOperator f) {
+            v = new float[steps + 1];
+            for (int i = 0; i <= steps; i++) v[i] = (float) f.applyAsDouble(max * i / steps);
+            scale = steps / max;
+            last = steps;
+        }
+
+        double at(double x) {
+            double p = x * scale;
+            int i = (int) p;
+            if (i >= last) return v[last];
+            if (!(p > 0)) return v[0];
+            return v[i] + (v[i + 1] - v[i]) * (p - i);
+        }
     }
 
     private static int to8(double v) {
@@ -1232,15 +1374,53 @@ final class RealisticShader {
                 }
             }
             if (withClouds && dy > 0.005 && coverage > 0 && cam.y < CLOUD_TOP) {
-                cloud(dx, dy, dz, REFLECTION_STEPS, Noise.hash((int) (dx * 7919), (int) (dy * 6007), (int) (dz * 4721)), cl);
+                reflectedClouds(dx, dy, dz, cl);
                 for (int k = 0; k < 3; k++) out[k] = out[k] * cl[3] + cl[k];
             }
         }
 
         private final double[] cl = new double[4];
-        /** Clouds over the picture at half resolution: light (r, g, b) and what's left of the sky behind (a). */
+        /**
+         * Clouds by direction for reflections, in cells of {@link #REFLECTION_CELL} by azimuth and elevation, each
+         * worked out the first time a reflection needs it (NaN until then). Waves blur reflections, so they don't
+         * need clouds for every pixel. One row of azimuths per elevation, made as needed.
+         */
+        private static final double REFLECTION_CELL = Math.toRadians(0.15);
+        private static final int REFLECTION_AZ = (int) Math.ceil(2 * Math.PI / REFLECTION_CELL);
+        private final float[][] reflected = new float[(int) Math.ceil(Math.PI / 2 / REFLECTION_CELL) + 2][];
+        private final double[] corner = new double[4];
+
+        private void reflectedClouds(double dx, double dy, double dz, double[] out) {
+            // Azimuth from -pi to pi, like atan2(dz, dx), and elevation.
+            double dh = Math.sqrt(dx * dx + dz * dz), az = dh > 0 ? Atmosphere.acos(Math.clamp(dx / dh, -1, 1)) : 0;
+            double fa = ((dz < 0 ? -az : az) + Math.PI) / REFLECTION_CELL, fe = (Math.PI / 2 - Atmosphere.acos(Math.min(1, dy))) / REFLECTION_CELL;
+            int a0 = (int) fa, e0 = Math.min((int) fe, reflected.length - 2);
+            double ta = fa - a0, te = fe - e0;
+            out[0] = out[1] = out[2] = out[3] = 0;
+            for (int j = 0; j < 4; j++) {
+                int a = (a0 + (j & 1)) % REFLECTION_AZ, e = e0 + (j >> 1);
+                float[] row = reflected[e];
+                if (row == null) {
+                    row = reflected[e] = new float[REFLECTION_AZ * 4];
+                    java.util.Arrays.fill(row, Float.NaN);
+                }
+                if (Float.isNaN(row[a * 4])) {
+                    double el = e * REFLECTION_CELL, ca = a * REFLECTION_CELL - Math.PI, ry = Math.sin(el);
+                    if (ry > 0.005) {
+                        cloud(Math.cos(el) * Math.cos(ca), ry, Math.cos(el) * Math.sin(ca), CLOUD_STEPS, 0.5, corner);
+                    } else {
+                        corner[0] = corner[1] = corner[2] = 0;
+                        corner[3] = 1;
+                    }
+                    for (int k = 0; k < 4; k++) row[a * 4 + k] = (float) corner[k];
+                }
+                double wt = ((j & 1) == 0 ? 1 - ta : ta) * ((j >> 1) == 0 ? 1 - te : te);
+                for (int k = 0; k < 4; k++) out[k] += row[a * 4 + k] * wt;
+            }
+        }
+        /** Clouds over the picture in cells of cloudCell pixels: light (r, g, b) and what's left of the sky behind (a). */
         private float[] cloudLight;
-        private int cloudW, cloudH;
+        private int cloudW, cloudH, cloudCell = 2;
 
         /**
          * Sky behind the picture at a pixel: the sky as {@link #radiance} draws it, with clouds from the half
@@ -1249,7 +1429,7 @@ final class RealisticShader {
         /** How much of the sky behind pixel (x, y) the clouds let through. */
         double cloudTransmittance(int x, int y) {
             if (cloudLight == null) return 1;
-            float a = cloudLight[(Math.min(cloudH - 1, y / 2) * cloudW + Math.min(cloudW - 1, x / 2)) * 4 + 3];
+            float a = cloudLight[(Math.min(cloudH - 1, y / cloudCell) * cloudW + Math.min(cloudW - 1, x / cloudCell)) * 4 + 3];
             return a < 0 ? 1 : a;
         }
 
@@ -1257,7 +1437,7 @@ final class RealisticShader {
             radiance(dx, dy, dz, true, out, false);
             if (cloudLight == null || dy <= 0.005) return;
             // Bilinear, from the cells that were computed.
-            double fx = (x + 0.5) / 2 - 0.5, fy = (y + 0.5) / 2 - 0.5;
+            double fx = (x + 0.5) / cloudCell - 0.5, fy = (y + 0.5) / cloudCell - 0.5;
             int x0 = Mth.floor(fx), y0 = Mth.floor(fy);
             double tx = fx - x0, ty = fy - y0, wsum = 0, r = 0, g = 0, b = 0, a = 0;
             for (int j = 0; j < 2; j++) {
@@ -1279,23 +1459,25 @@ final class RealisticShader {
         }
 
         /**
-         * Marches the clouds for every pixel where the sky can show (also through terrain fading into it), at half resolution, then blurs them a little:
-         * each ray starts at a slightly different depth (a dither), which the blur turns into smooth gradients.
+         * Marches the clouds for every pixel where the sky can show (also through terrain fading into it), then blurs
+         * them a little: each ray starts at a slightly different depth (a dither), which the blur turns into smooth
+         * gradients. In cells of 2x2 pixels at 1080p, and as many cells as that in bigger pictures: they're soft.
          */
         void prepareClouds(SimpleShader.Frame f, int w, int h, float[] dist, double[] depth, int fbW, int scale, double fadeStart) {
             if (flat != null || coverage <= 0 || cam.y >= CLOUD_TOP) return;
-            cloudW = (w + 1) / 2; cloudH = (h + 1) / 2;
+            int cell = cloudCell = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080))));
+            cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
             Vector3d tmp = new Vector3d();
             for (int y = 0; y < cloudH; y++) {
                 Throttle.checkpoint();
                 for (int x = 0; x < cloudW; x++) {
                     int o = (y * cloudW + x) * 4;
-                    // Not needed where the 2x2 pixels are all solid terrain, closer than where it fades into the sky.
+                    // Not needed where the cell's pixels are all solid terrain, closer than where it fades into the sky.
                     boolean needed = false;
-                    for (int j = 0; j < 2 && !needed; j++) {
-                        for (int i = 0; i < 2 && !needed; i++) {
-                            int px = Math.min(w - 1, x * 2 + i), py = Math.min(h - 1, y * 2 + j);
+                    for (int j = 0; j < cell && !needed; j++) {
+                        for (int i = 0; i < cell && !needed; i++) {
+                            int px = Math.min(w - 1, x * cell + i), py = Math.min(h - 1, y * cell + j);
                             if (!(dist[py * w + px] < fadeStart)) needed = true;
                             else {
                                 int row = (h - 1 - py) * scale;
@@ -1306,7 +1488,7 @@ final class RealisticShader {
                         }
                     }
                     if (!needed) { c[o + 3] = -1; continue; }
-                    double ndcX = (x * 2 + 1.0) / w * 2 - 1, ndcY = 1 - (y * 2 + 1.0) / h * 2;
+                    double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
                     tmp.set(ndcX, ndcY, 1.0);
                     f.inverseViewProjection().transformProject(tmp);
                     double dx = tmp.x - cam.x, dy = tmp.y - cam.y, dz = tmp.z - cam.z, l = Math.sqrt(dx * dx + dy * dy + dz * dz);
@@ -1350,7 +1532,7 @@ final class RealisticShader {
 
         /** Extinction of cloud at density 1, per block. */
         private static final double CLOUD_EXTINCTION = 0.045;
-        private static final int CLOUD_STEPS = 32, REFLECTION_STEPS = 14;
+        private static final int CLOUD_STEPS = 32;
         private static final double[] LIGHT_STEPS = {18, 40, 85, 170};
 
         /**
@@ -1445,7 +1627,43 @@ final class RealisticShader {
             double strength = 0.75 * smoothstep(0.18, 0.45, atm.sy);
             if (coverage <= 0 || strength <= 0 || y >= CLOUD_BOTTOM) return 1;
             double t = ((CLOUD_BOTTOM + CLOUD_TOP) * 0.4 - y) / atm.sy;
-            return 1 - strength * smoothstep(0.02, 0.35, cloudCover(x + atm.sx * t, z + atm.sz * t));
+            return 1 - strength * smoothstep(0.02, 0.35, shadowCover(x + atm.sx * t, z + atm.sz * t));
+        }
+
+        /**
+         * {@link #cloudCover} for cloud shadows, interpolated from cells of SHADOW_CELL blocks: the shadows are soft,
+         * and the clouds' smallest features are about 90 blocks across. In tiles of SHADOW_TILE cells, made as needed.
+         */
+        private static final int SHADOW_CELL = 4, SHADOW_TILE = 64;
+        private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<float[]> shadowTiles = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+        private long shadowKey = Long.MIN_VALUE;
+        private float[] shadowTile;
+
+        private double shadowCover(double x, double z) {
+            double fx = x / SHADOW_CELL, fz = z / SHADOW_CELL;
+            int cx = Mth.floor(fx), cz = Mth.floor(fz);
+            int tileX = Math.floorDiv(cx, SHADOW_TILE), tileZ = Math.floorDiv(cz, SHADOW_TILE);
+            long key = (long) tileX << 32 | (tileZ & 0xFFFFFFFFL);
+            if (key != shadowKey) {
+                shadowTile = shadowTiles.get(key);
+                if (shadowTile == null) {
+                    // One more row and column than cells, for the corners on the far edges.
+                    int n = SHADOW_TILE + 1;
+                    shadowTile = new float[n * n];
+                    for (int j = 0; j < n; j++) {
+                        for (int i = 0; i < n; i++) {
+                            shadowTile[j * n + i] = (float) cloudCover((double) (tileX * SHADOW_TILE + i) * SHADOW_CELL,
+                                    (double) (tileZ * SHADOW_TILE + j) * SHADOW_CELL);
+                        }
+                    }
+                    shadowTiles.put(key, shadowTile);
+                }
+                shadowKey = key;
+            }
+            int n = SHADOW_TILE + 1, o = (cz - tileZ * SHADOW_TILE) * n + cx - tileX * SHADOW_TILE;
+            double tx = fx - cx, tz = fz - cz;
+            float[] c = shadowTile;
+            return (c[o] * (1 - tx) + c[o + 1] * tx) * (1 - tz) + (c[o + n] * (1 - tx) + c[o + n + 1] * tx) * tz;
         }
     }
 
@@ -1455,7 +1673,7 @@ final class RealisticShader {
             int hsh = x * 374761393 + y * 668265263 + z * 1274126177;
             hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
             hsh ^= hsh >>> 16;
-            return (hsh & 0x7FFFFFFF) / (double) 0x7FFFFFFF;
+            return (hsh & 0x7FFFFFFF) * (1.0 / 0x7FFFFFFF);
         }
 
         static double value(double x, double y) {
@@ -1508,8 +1726,19 @@ final class RealisticShader {
     /** AgX filmic tone mapping (Blender/Filament curve fit, as used by three.js). */
     static final class AgX {
         private static final double MIN_EV = -12.47393, MAX_EV = 4.026069;
+        /** Linear values above this get {@link Math#pow} instead of the table. */
+        private static final double GAMMA_MAX = 2;
+        private final double saturation;
+        /** The curve and the contrast, over the curve's input (0-1), and the display gamma. */
+        private final Curve look, gamma;
 
-        static void apply(double[] c, double saturation, double contrast) {
+        AgX(double saturation, double contrast) {
+            this.saturation = saturation;
+            look = new Curve(4096, 1, x -> contrast != 1 ? Math.pow(polynomial(x), contrast) : polynomial(x));
+            gamma = new Curve(8192, GAMMA_MAX, v -> Math.pow(v, 2.2));
+        }
+
+        void apply(double[] c) {
             // Linear sRGB -> Rec.2020 -> AgX inset.
             double r = 0.6274 * c[0] + 0.3293 * c[1] + 0.0433 * c[2];
             double g = 0.0691 * c[0] + 0.9195 * c[1] + 0.0113 * c[2];
@@ -1517,24 +1746,31 @@ final class RealisticShader {
             double ir = 0.856627153315983 * r + 0.0951212405381588 * g + 0.0482516061458583 * b;
             double ig = 0.137318972929847 * r + 0.761241990602591 * g + 0.101439036467562 * b;
             double ib = 0.11189821299995 * r + 0.0767994186031903 * g + 0.811302368396859 * b;
-            ir = curve(ir); ig = curve(ig); ib = curve(ib);
             // Look: contrast (power) and saturation in the display-encoded space.
-            if (contrast != 1) { ir = Math.pow(ir, contrast); ig = Math.pow(ig, contrast); ib = Math.pow(ib, contrast); }
+            ir = look.at(position(ir)); ig = look.at(position(ig)); ib = look.at(position(ib));
             double luma = 0.2126 * ir + 0.7152 * ig + 0.0722 * ib;
             ir = luma + (ir - luma) * saturation; ig = luma + (ig - luma) * saturation; ib = luma + (ib - luma) * saturation;
             // AgX outset -> linear -> Rec.2020 -> linear sRGB.
             double or = 1.1271005818144368 * ir - 0.11060664309660323 * ig - 0.016493938717834573 * ib;
             double og = -0.1413297634984383 * ir + 1.157823702216272 * ig - 0.016493938717834257 * ib;
             double ob = -0.14132976349843826 * ir - 0.11060664309660294 * ig + 1.2519364065950405 * ib;
-            or = Math.pow(Math.max(0, or), 2.2); og = Math.pow(Math.max(0, og), 2.2); ob = Math.pow(Math.max(0, ob), 2.2);
+            or = linear(or); og = linear(og); ob = linear(ob);
             c[0] = Math.clamp(1.6605 * or - 0.5876 * og - 0.0728 * ob, 0, 1);
             c[1] = Math.clamp(-0.1246 * or + 1.1329 * og - 0.0083 * ob, 0, 1);
             c[2] = Math.clamp(-0.0182 * or - 0.1006 * og + 1.1187 * ob, 0, 1);
         }
 
-        private static double curve(double v) {
-            v = Math.log(Math.max(v, 1e-10)) / Math.log(2);
-            double x = Math.clamp((v - MIN_EV) / (MAX_EV - MIN_EV), 0, 1);
+        private double linear(double v) {
+            return v <= 0 ? 0 : v < GAMMA_MAX ? gamma.at(v) : Math.pow(v, 2.2);
+        }
+
+        /** Where a value lies on the curve, 0-1 (log2, from MIN_EV to MAX_EV). */
+        private static double position(double v) {
+            v = fastLog(Math.max(v, 1e-10)) / LN2;
+            return Math.clamp((v - MIN_EV) / (MAX_EV - MIN_EV), 0, 1);
+        }
+
+        private static double polynomial(double x) {
             double x2 = x * x, x4 = x2 * x2;
             return Math.clamp(15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232, 0, 1);
         }

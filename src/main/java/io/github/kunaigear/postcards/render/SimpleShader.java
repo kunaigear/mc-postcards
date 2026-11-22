@@ -61,6 +61,7 @@ final class SimpleShader {
         var skyLight = level.getLightEngine().getLayerListener(LightLayer.SKY);
         int maxY = LoadedChunks.highestBlock(level);
         LightBlockers blockers = new LightBlockers(level);
+        blockers.aim(sx, sz, MAX_SHADOW_STEPS, Mth.floor(f.camera().x) >> 4, Mth.floor(f.camera().z) >> 4, (int) Math.ceil(f.fogEnd() / 16) + 1);
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
         double fogR = ((f.fogColor() >> 16) & 255) / 255.0, fogG = ((f.fogColor() >> 8) & 255) / 255.0, fogB = (f.fogColor() & 255) / 255.0;
@@ -134,6 +135,9 @@ final class SimpleShader {
         double tMaxY = dy == 0 ? Double.POSITIVE_INFINITY : ((dy > 0 ? y + 1 - oy : oy - y) * tDeltaY);
         double tMaxZ = dz == 0 ? Double.POSITIVE_INFINITY : ((dz > 0 ? z + 1 - oz : oz - z) * tDeltaZ);
 
+        // Rising towards the sun, a ray above everything it can still reach meets nothing more.
+        boolean up = dy > 0;
+        int cx = x >> 4, cz = z >> 4, reachTop = up ? blockers.reachTop(x, z, MAX_SHADOW_STEPS) : Integer.MAX_VALUE;
         for (int i = 0; i < MAX_SHADOW_STEPS; i++) {
             if (tMaxX < tMaxY && tMaxX < tMaxZ) {
                 x += stepX;
@@ -146,6 +150,12 @@ final class SimpleShader {
                 tMaxZ += tDeltaZ;
             }
             if (y > maxY) return false;
+            if (up && ((x >> 4) != cx || (z >> 4) != cz)) {
+                cx = x >> 4;
+                cz = z >> 4;
+                reachTop = blockers.reachTop(x, z, MAX_SHADOW_STEPS - 1 - i);
+            }
+            if (y > reachTop) return false;
             if (blockers.at(x, y, z) != LightBlockers.CLEAR) return true;
         }
         return false;

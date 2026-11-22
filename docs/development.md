@@ -113,7 +113,8 @@ to this checkout, so you can keep editing while it runs. Both sides run a frozen
 pairs, each pinned to its own CPU cores with `taskset`, with `renderCpuShare` 1 and 3 rounds. The prepared world in
 `run/benchmark/world` is copied to both sides before every pair. Three pairs on 2 cores each need 5 CPUs and take
 about 15 minutes, longer when one side is much slower, since each pair waits for its slower side. The results are
-saved in `run/benchmark/compare/`.
+saved in `run/benchmark/compare/`. `--width` and `--height` compare at another picture size; at 4K it takes about
+25 minutes.
 
 The summary has the ratio of render-thread CPU time, allocation and wall time per scene, with a 95% interval, and
 whether each scene's pictures are identical. The script exits with 1 when:

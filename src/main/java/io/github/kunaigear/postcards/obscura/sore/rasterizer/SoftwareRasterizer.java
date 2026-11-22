@@ -212,7 +212,7 @@ public class SoftwareRasterizer implements Rasterizer {
                         fIn.shade = v0.shade;
 
                         CommandCulling.drawn(idx);
-                        int src = record ? recordFragment(shader, fIn, uniforms, idx, gbuffer, seeThrough) : shader.fragment(fIn, uniforms);
+                        int src = record ? recordFragment(shader, fIn, uniforms, idx, x, y, gbuffer, seeThrough) : shader.fragment(fIn, uniforms);
                         int alpha = (src >>> 24) & 0xFF;
 
                         if (alpha == 255) {
@@ -236,7 +236,7 @@ public class SoftwareRasterizer implements Rasterizer {
         }
     }
 
-    private int recordFragment(Shader shader, FragmentIn in, Uniforms uniforms, int idx, GBuffer gbuffer, SeeThrough seeThrough) {
+    private int recordFragment(Shader shader, FragmentIn in, Uniforms uniforms, int idx, int x, int y, GBuffer gbuffer, SeeThrough seeThrough) {
         double fogStart = uniforms.fogStart, fogEnd = uniforms.fogEnd;
         uniforms.fogStart = 1.0e9;
         uniforms.fogEnd = 2.0e9;
@@ -247,7 +247,7 @@ public class SoftwareRasterizer implements Rasterizer {
             uniforms.fogStart = fogStart;
             uniforms.fogEnd = fogEnd;
         }
-        if (gbuffer != null) gbuffer.record(idx, in, uniforms, src);
+        if (gbuffer != null) gbuffer.record(x, y, in, uniforms, src);
         int alpha = src >>> 24;
         if (seeThrough != null && alpha > 0 && alpha < 255) {
             // Called before the fragment is blended, so the colour buffer still holds what's behind it.

@@ -13,6 +13,15 @@ import org.joml.Vector4d;
 
 public final class MatteShader implements Shader {
     private static final Vector4d LOCAL = new Vector4d();
+    /** i / 255 for 8-bit channels, as double and as float division, to save a division per channel. */
+    private static final double[] UNIT = new double[256];
+    private static final float[] UNIT_F = new float[256];
+    static {
+        for (int i = 0; i < 256; i++) {
+            UNIT[i] = i / 255.0;
+            UNIT_F[i] = i / 255.0f;
+        }
+    }
 
     @Override
     public void vertex(Model model, int index, Uniforms uniforms, VertexOut out) {
@@ -44,24 +53,26 @@ public final class MatteShader implements Shader {
         in.texel = tex;
 
         int alpha = (tex >>> 24) & 0xFF;
-        double texR = ((tex >> 16) & 0xFF) / 255.0;
-        double texG = ((tex >> 8) & 0xFF) / 255.0;
-        double texB = (tex & 0xFF) / 255.0;
+        double texR = UNIT[(tex >> 16) & 0xFF];
+        double texG = UNIT[(tex >> 8) & 0xFF];
+        double texB = UNIT[tex & 0xFF];
 
-        double r = texR * light * (ARGB.red(in.tint) / 255.0);
-        double g = texG * light * (ARGB.green(in.tint) / 255.0);
-        double b = texB * light * (ARGB.blue(in.tint) / 255.0);
+        double r = texR * light * UNIT[ARGB.red(in.tint)];
+        double g = texG * light * UNIT[ARGB.green(in.tint)];
+        double b = texB * light * UNIT[ARGB.blue(in.tint)];
 
         Vector3d fragPos = new Vector3d(in.worldX, in.worldY, in.worldZ);
         double dist = fragPos.distance(uniforms.cameraPos);
 
-        double fogFactor = (uniforms.fogEnd - dist) / (uniforms.fogEnd - uniforms.fogStart);
+        // Nearer than where the fog starts, the factor below is at least 1 and clamps to exactly 1.
+        double fogFactor = dist <= uniforms.fogStart && uniforms.fogEnd > uniforms.fogStart ? 1.0
+                : (uniforms.fogEnd - dist) / (uniforms.fogEnd - uniforms.fogStart);
         fogFactor = Math.clamp(fogFactor, 0.0f, 1.0f);
 
         int fogColor = uniforms.fogColor;
-        double fogR = ARGB.red(fogColor) / 255.0f;
-        double fogG = ARGB.green(fogColor) / 255.0f;
-        double fogB = ARGB.blue(fogColor) / 255.0f;
+        double fogR = UNIT_F[ARGB.red(fogColor)];
+        double fogG = UNIT_F[ARGB.green(fogColor)];
+        double fogB = UNIT_F[ARGB.blue(fogColor)];
 
         double finalR = (r * fogFactor + fogR * (1.0f - fogFactor));
         double finalG = (g * fogFactor + fogG * (1.0f - fogFactor));

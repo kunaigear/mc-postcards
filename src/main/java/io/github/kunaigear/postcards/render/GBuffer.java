@@ -26,6 +26,8 @@ public final class GBuffer {
     final int centre;
     /** Order of preference of each sample in a block: nearest the centre first. */
     private final int[] rank;
+    /** For each framebuffer column and row: the output pixel's column and row, and the sample's column and row. */
+    private final int[] outX, sampleX, outY, sampleY;
 
     /** Opaque: texture colour times tint (sRGB, alpha unused), normal (packed), lights (packed), Camera Obscura's light. */
     final int[] albedo, normal, light;
@@ -47,6 +49,18 @@ public final class GBuffer {
         for (int i = 0; i < rank.length; i++) {
             int dx = i % scale - half, dy = i / scale - half;
             rank[i] = (dx * dx + dy * dy) * rank.length + i;
+        }
+        outX = new int[fbWidth];
+        sampleX = new int[fbWidth];
+        for (int fx = 0; fx < fbWidth; fx++) {
+            outX[fx] = fx / scale;
+            sampleX[fx] = fx % scale;
+        }
+        outY = new int[height * scale];
+        sampleY = new int[height * scale];
+        for (int fy = 0; fy < outY.length; fy++) {
+            outY[fy] = height - 1 - fy / scale;
+            sampleY[fy] = (fy % scale) * scale;
         }
         int n = width * height;
         albedo = new int[n];
@@ -80,14 +94,14 @@ public final class GBuffer {
 
     /**
      * Called for every fragment that passed the depth test, with the colour Camera Obscura's terrain shader
-     * returned for it. {@code idx} is the framebuffer index (rows bottom-up).
+     * returned for it. (fx, fy) is its place in the framebuffer (rows bottom-up).
      */
-    public void record(int idx, FragmentIn in, Uniforms uniforms, int src) {
-        int fx = idx % fbWidth, fy = idx / fbWidth;
-        int ox = fx / scale, oy = height - 1 - fy / scale;
-        if (ox >= width || oy < 0) return;
+    public void record(int fx, int fy, FragmentIn in, Uniforms uniforms, int src) {
+        if (fy >= outY.length) return;
+        int ox = outX[fx], oy = outY[fy];
+        if (ox >= width) return;
         int i = oy * width + ox;
-        int sample = (fy % scale) * scale + fx % scale;
+        int sample = sampleY[fy] + sampleX[fx];
 
         int alpha = src >>> 24;
         if (alpha == 0) return; // cut-out part of a texture: nothing is drawn
@@ -148,10 +162,17 @@ public final class GBuffer {
         return (int) Math.round((v * 0.5 + 0.5) * 1023);
     }
 
-    static double nx(int p) { return (p & 1023) / 1023.0 * 2 - 1; }
-    static double ny(int p) { return ((p >> 10) & 1023) / 1023.0 * 2 - 1; }
-    static double nz(int p) { return ((p >> 20) & 1023) / 1023.0 * 2 - 1; }
-    static double sky(int p) { return (p & 255) / 255.0; }
-    static double block(int p) { return ((p >> 8) & 255) / 255.0; }
-    static double ao(int p) { return ((p >> 16) & 255) / 255.0; }
+    /** The values the packed fields stand for, looked up instead of divided (the shader unpacks them often). */
+    private static final double[] NORMAL = new double[1024], UNIT = new double[256];
+    static {
+        for (int i = 0; i < 1024; i++) NORMAL[i] = i / 1023.0 * 2 - 1;
+        for (int i = 0; i < 256; i++) UNIT[i] = i / 255.0;
+    }
+
+    static double nx(int p) { return NORMAL[p & 1023]; }
+    static double ny(int p) { return NORMAL[(p >> 10) & 1023]; }
+    static double nz(int p) { return NORMAL[(p >> 20) & 1023]; }
+    static double sky(int p) { return UNIT[p & 255]; }
+    static double block(int p) { return UNIT[(p >> 8) & 255]; }
+    static double ao(int p) { return UNIT[(p >> 16) & 255]; }
 }
