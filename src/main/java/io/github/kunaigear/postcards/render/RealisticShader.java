@@ -1457,11 +1457,11 @@ final class RealisticShader {
         /**
          * Marches the clouds for every pixel where the sky can show (also through terrain fading into it), then blurs
          * them a little: each ray starts at a slightly different depth (a dither), which the blur turns into smooth
-         * gradients. In cells of 2x2 pixels.
+         * gradients. In cells of 2x2 pixels at 1080p, and as many cells as that in bigger pictures: they're soft.
          */
         void prepareClouds(SimpleShader.Frame f, int w, int h, float[] dist, double[] depth, int fbW, int scale, double fadeStart) {
             if (flat != null || coverage <= 0 || cam.y >= CLOUD_TOP) return;
-            int cell = cloudCell;
+            int cell = cloudCell = Math.max(2, (int) Math.round(w / 960.0));
             cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
             Vector3d tmp = new Vector3d();
