@@ -1208,32 +1208,50 @@ final class RealisticShader {
 
     /**
      * Contrast-adaptive sharpening (after AMD's CAS): sharpens less where the picture already has strong edges, so
-     * there are no halos. Then quantises to 8 bits, with a little noise that hides banding in smooth skies.
+     * there are no halos. Then quantises to 8 bits, with a little noise that hides banding in smooth skies. In float
+     * loops over one row and channel at a time, which are about twice as fast as a loop over pixels in doubles.
      */
     private static void sharpen(int[] px, float[] r, float[] g, float[] b, int w, int h, double sharpness) {
         float[][] ch = {r, g, b};
-        int[] out = new int[3];
+        float[] dither = new float[w], out = new float[w];
+        int[][] q = new int[3][w];
+        float k = (float) (-0.2 * sharpness);
         for (int y = 0; y < h; y++) {
             Throttle.checkpoint();
             int up = Math.max(0, y - 1) * w, down = Math.min(h - 1, y + 1) * w, row = y * w;
+            int hy = y * 668265263 + 7 * 1274126177;
             for (int x = 0; x < w; x++) {
-                int i = row + x, left = row + Math.max(0, x - 1), right = row + Math.min(w - 1, x + 1);
-                double dither = (Noise.hash(x, y, 7) - 0.5) / 255.0;
-                for (int k = 0; k < 3; k++) {
-                    float[] a = ch[k];
-                    double c = a[i], n = a[up + x], s = a[down + x], e = a[right], wv = a[left];
-                    if (sharpness > 0) {
-                        double mn = Math.min(c, Math.min(Math.min(n, s), Math.min(e, wv)));
-                        double mx = Math.max(c, Math.max(Math.max(n, s), Math.max(e, wv)));
-                        double amp = Math.sqrt(Math.clamp(Math.min(mn, 1 - mx) / Math.max(mx, 1e-5), 0, 1));
-                        double wt = -0.2 * sharpness * amp;
-                        c = (c + wt * (n + s + e + wv)) / (1 + 4 * wt);
-                    }
-                    out[k] = to8(c + dither);
-                }
-                px[i] = 0xFF000000 | out[0] << 16 | out[1] << 8 | out[2];
+                int hsh = x * 374761393 + hy;
+                hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
+                hsh ^= hsh >>> 16;
+                dither[x] = ((hsh & 0x7FFFFFFF) * (1f / 0x7FFFFFFF) - 0.5f) * (1f / 255);
             }
+            for (int c = 0; c < 3; c++) {
+                float[] a = ch[c];
+                if (sharpness > 0 && w > 2) {
+                    for (int x = 1; x < w - 1; x++) {
+                        out[x] = cas(a[row + x], a[up + x], a[down + x], a[row + x + 1], a[row + x - 1], k);
+                    }
+                    out[0] = cas(a[row], a[up], a[down], a[row + 1], a[row], k);
+                    out[w - 1] = cas(a[row + w - 1], a[up + w - 1], a[down + w - 1], a[row + w - 1], a[row + w - 2], k);
+                } else {
+                    System.arraycopy(a, row, out, 0, w);
+                }
+                int[] qc = q[c];
+                for (int x = 0; x < w; x++) qc[x] = (int) (Math.min(Math.max(out[x] + dither[x], 0f), 1f) * 255 + 0.5f);
+            }
+            int[] q0 = q[0], q1 = q[1], q2 = q[2];
+            for (int x = 0; x < w; x++) px[row + x] = 0xFF000000 | q0[x] << 16 | q1[x] << 8 | q2[x];
         }
+    }
+
+    /** One channel of {@link #sharpen}: the pixel and its four neighbours; {@code k}: -0.2 x sharpness. */
+    private static float cas(float c, float n, float s, float e, float wv, float k) {
+        float mn = Math.min(c, Math.min(Math.min(n, s), Math.min(e, wv)));
+        float mx = Math.max(c, Math.max(Math.max(n, s), Math.max(e, wv)));
+        float amp = (float) Math.sqrt(Math.min(Math.max(Math.min(mn, 1 - mx) / Math.max(mx, 1e-5f), 0f), 1f));
+        float wt = k * amp;
+        return (c + wt * (n + s + e + wv)) / (1 + 4 * wt);
     }
 
     /** Luminance below which each given fraction of (every 7th) pixel lies; the sun's disc is ignored. */
@@ -1348,8 +1366,29 @@ final class RealisticShader {
         }
     }
 
-    private static int to8(double v) {
-        return (int) Math.round(Math.clamp(v, 0, 1) * 255);
+    /**
+     * A function of a positive value that changes with its logarithm, as a table in steps of 1/64 of a doubling
+     * between 2^lo and 2^hi, indexed by the bits of the value as a float: no logarithm needed. Linear in the value
+     * within each step. Clamps to the ends.
+     */
+    static final class LogCurve {
+        private static final int SHIFT = 23 - 6;
+        private final float[] v;
+        private final int first, last;
+
+        LogCurve(double lo, double hi, java.util.function.DoubleUnaryOperator f) {
+            first = Float.floatToRawIntBits((float) Math.scalb(1.0, (int) Math.floor(lo))) >> SHIFT;
+            last = Float.floatToRawIntBits((float) Math.scalb(1.0, (int) Math.ceil(hi))) >> SHIFT;
+            v = new float[last - first + 1];
+            for (int i = 0; i < v.length; i++) v[i] = (float) f.applyAsDouble(Float.intBitsToFloat((first + i) << SHIFT));
+        }
+
+        double at(double x) {
+            int bits = Float.floatToRawIntBits((float) x), i = (bits >> SHIFT) - first;
+            if (i < 0) return v[0];
+            if (i >= v.length - 1) return v[v.length - 1];
+            return v[i] + (v[i + 1] - v[i]) * ((bits & ((1 << SHIFT) - 1)) * (1.0 / (1 << SHIFT)));
+        }
     }
 
     /** Sky radiance for a view direction: atmosphere, sun and moon discs, stars and clouds. */
@@ -1761,26 +1800,35 @@ final class RealisticShader {
         private static final double MIN_EV = -12.47393, MAX_EV = 4.026069;
         /** Linear values above this get {@link Math#pow} instead of the table. */
         private static final double GAMMA_MAX = 2;
+        /** Linear sRGB -> Rec.2020 -> AgX inset, as one matrix (row-major). */
+        private static final double[] INSET = multiply(new double[]{
+                0.856627153315983, 0.0951212405381588, 0.0482516061458583,
+                0.137318972929847, 0.761241990602591, 0.101439036467562,
+                0.11189821299995, 0.0767994186031903, 0.811302368396859}, new double[]{
+                0.6274, 0.3293, 0.0433,
+                0.0691, 0.9195, 0.0113,
+                0.0164, 0.0880, 0.8956});
         private final double saturation;
-        /** The curve and the contrast, over the curve's input (0-1), and the display gamma. */
-        private final Curve look, gamma;
+        /** The curve with the contrast, by the inset value (see {@link LogCurve}), and the display gamma. */
+        private final LogCurve look;
+        private final Curve gamma;
 
         AgX(double saturation, double contrast) {
             this.saturation = saturation;
-            look = new Curve(4096, 1, x -> contrast != 1 ? Math.pow(polynomial(x), contrast) : polynomial(x));
+            look = new LogCurve(MIN_EV, MAX_EV, v -> {
+                double x = position(v);
+                return contrast != 1 ? Math.pow(polynomial(x), contrast) : polynomial(x);
+            });
             gamma = new Curve(8192, GAMMA_MAX, v -> Math.pow(v, 2.2));
         }
 
         void apply(double[] c) {
-            // Linear sRGB -> Rec.2020 -> AgX inset.
-            double r = 0.6274 * c[0] + 0.3293 * c[1] + 0.0433 * c[2];
-            double g = 0.0691 * c[0] + 0.9195 * c[1] + 0.0113 * c[2];
-            double b = 0.0164 * c[0] + 0.0880 * c[1] + 0.8956 * c[2];
-            double ir = 0.856627153315983 * r + 0.0951212405381588 * g + 0.0482516061458583 * b;
-            double ig = 0.137318972929847 * r + 0.761241990602591 * g + 0.101439036467562 * b;
-            double ib = 0.11189821299995 * r + 0.0767994186031903 * g + 0.811302368396859 * b;
+            double[] m = INSET;
+            double ir = m[0] * c[0] + m[1] * c[1] + m[2] * c[2];
+            double ig = m[3] * c[0] + m[4] * c[1] + m[5] * c[2];
+            double ib = m[6] * c[0] + m[7] * c[1] + m[8] * c[2];
             // Look: contrast (power) and saturation in the display-encoded space.
-            ir = look.at(position(ir)); ig = look.at(position(ig)); ib = look.at(position(ib));
+            ir = look.at(ir); ig = look.at(ig); ib = look.at(ib);
             double luma = 0.2126 * ir + 0.7152 * ig + 0.0722 * ib;
             ir = luma + (ir - luma) * saturation; ig = luma + (ig - luma) * saturation; ib = luma + (ib - luma) * saturation;
             // AgX outset -> linear -> Rec.2020 -> linear sRGB.
@@ -1799,8 +1847,14 @@ final class RealisticShader {
 
         /** Where a value lies on the curve, 0-1 (log2, from MIN_EV to MAX_EV). */
         private static double position(double v) {
-            v = fastLog(Math.max(v, 1e-10)) / LN2;
+            v = Math.log(Math.max(v, 1e-10)) / LN2;
             return Math.clamp((v - MIN_EV) / (MAX_EV - MIN_EV), 0, 1);
+        }
+
+        private static double[] multiply(double[] a, double[] b) {
+            double[] out = new double[9];
+            for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++) out[r * 3 + c] += a[r * 3 + k] * b[k * 3 + c];
+            return out;
         }
 
         private static double polynomial(double x) {
