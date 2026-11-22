@@ -8,7 +8,7 @@ players don't need anything for them. They're unrelated to Iris shader packs on 
 | `"shader"` | Look | Extra time per camera (1080p, 2-core host) |
 |---|---|---|
 | `simple` (default) | The renderer's picture with sun shadows, warm light, haze, bloom and a colour grade. | about 1–2 s |
-| `realistic` | Relit from scratch, in the style of shader packs like Photon: physical sky, volumetric clouds, soft shadows, sun rays, leaves that glow in the sun, reflections in water, filmic colour. | about 8–13 s |
+| `realistic` | Relit from scratch, in the style of shader packs like Photon: physical sky, volumetric clouds, soft shadows, sun rays, leaves that glow in the sun, reflections in water, filmic colour. | about 7–11 s |
 | `none` | The renderer's plain picture. | – |
 
 Choose one for every camera with `"shader"` in the config, or for one camera with
@@ -88,13 +88,15 @@ The realistic shader is tuned with `realisticSettings`:
 ### Cost
 
 In the [2-core benchmark](performance.md#shaders), with the default CPU limit, a 1080p picture of the village took
-32–33 s with the realistic shader, against 20 s with the simple one, and one of the peaks 24–26 s against 16 s. The
-shading itself took 11.5–13.5 s. TPS stayed at 19–20 in the worst second. At 4K the village took 71–75 s and the
-peaks 59–62 s ([Resolution](performance.md#resolution)). It needs about 170 MB of extra memory at 1080p, and about 4×
-that at 4K.
+30–33.5 s with the realistic shader, against 19 s with the simple one, and one of the peaks 21.5–23 s against 15.5 s.
+The shading itself took 10–13.5 s. TPS stayed at 19–20 in the worst second. At 4K the village took 61–67.5 s and the
+peaks 50.5–56.5 s ([Resolution](performance.md#resolution)). It needs about 170 MB of extra memory at 1080p, and
+about 4× that at 4K.
 
-Reflections take the clouds from a table of directions filled as they're needed, since waves blur them anyway, and
-pictures bigger than 1080p march the clouds over the picture in as many cells as 1080p does.
+Reflections take the clouds from a table of directions filled as they're needed, since waves blur them anyway.
+Pictures bigger than 1080p march the clouds over the picture, and work out ambient occlusion, in as many cells as
+1080p does, so both are softer at 1:1 than the rest of the picture. The haze's light is interpolated from a grid of
+8 × 8 pixel cells: it only depends on the view direction.
 
 The realistic shader replaces the renderer's sky, clouds and fog with its own.
 
