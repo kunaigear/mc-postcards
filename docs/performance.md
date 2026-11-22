@@ -69,7 +69,7 @@ from disk; the other two find it in the [distant terrain cache](distant-terrain.
 | `realistic` | 30–33.5 s | 21.5–23 s | 10–13.5 s |
 
 Loading the chunks in view takes 3–5 s, building their geometry 2.5–11 s, drawing the frame 4–9 s, and reading the
-distant terrain 8–11 s from disk or 1–2 s from the cache. There were at most two hitches per render, and the worst
+distant terrain 2.5–4 s from disk or 0.5–2 s from the cache. There were at most two hitches per render, and the worst
 second had 19–20 TPS. The idle server had no hitches.
 
 ### Weaker hosts

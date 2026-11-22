@@ -58,7 +58,7 @@ the server stops.
 
 ## Cost
 
-Reading the saved chunks takes a few seconds per camera: on the 2-core test host, about 10 s for about 4,600 chunks
+Reading the saved chunks takes a few seconds per camera: on the 2-core test host, about 4 s for about 4,600 chunks
 at the default 64 chunks, or about 1 s when they're in the [cache](#cache). Reads go through the server's own chunk storage, a few at a time, and pause while the
 server is busy. Drawing the distant blocks adds a few more seconds to the shader. In that test, TPS stayed at 20,
 the longest server tick while reading or shading was 12 ms, and memory use didn't change noticeably. Twice the
