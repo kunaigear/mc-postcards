@@ -9,7 +9,7 @@ import io.github.kunaigear.postcards.Postcards;
  * {@code cpuShare} of a core. A share above 1 lets {@link Parallel} split work across that many threads, rounded up,
  * each throttled to its part of the share. While the server is struggling (a slow or late tick in the last second)
  * it pauses entirely, so a busy server always wins. Sleeping also lowers the allocation rate, so garbage collections happen less often.
- * While nobody is online (and {@code fullSpeedWhenEmpty} is on) it doesn't sleep at all.
+ * While nobody is online (and {@code fullSpeedWhenEmpty} is on) it doesn't sleep at all and splits work across every core.
  */
 public final class Throttle {
     private static final ThreadLocal<Throttle> CURRENT = new ThreadLocal<>();
@@ -32,11 +32,13 @@ public final class Throttle {
         CURRENT.remove();
     }
 
-    /** How many threads the current render may use at once: its share in cores, rounded up. */
+    /** How many threads the current render may use at once: its share in cores, rounded up, or every core at full speed. */
     static int workers() {
         Throttle t = CURRENT.get();
         if (t == null) return 1;
-        return Math.clamp((long) Math.ceil(t.cpuShare), 1, Runtime.getRuntime().availableProcessors());
+        int cores = Runtime.getRuntime().availableProcessors();
+        if (Postcards.fullSpeed()) return cores;
+        return Math.clamp((long) Math.ceil(t.cpuShare), 1, cores);
     }
 
     /**

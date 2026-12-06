@@ -39,7 +39,7 @@ queue is done.
 ### Nobody online
 
 The CPU budget and backing off are there to protect players. While nobody is online, building geometry, drawing
-and shading use a full core and don't pause for slow ticks. Loading chunks and reading distant terrain still back off
+and shading don't sleep or pause for slow ticks, and the shaders split their work across every core. Loading chunks and reading distant terrain still back off
 as usual: they share the server's chunk loading and disk access, so pushing harder while it's behind doesn't make
 them finish sooner. The check runs every tick, so a player who joins mid-render gets the throttled render within a
 tick.
