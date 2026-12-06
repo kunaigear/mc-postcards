@@ -73,9 +73,6 @@ public final class LodTerrain {
     int chunks;
     /** The highest block anywhere in the distant terrain. */
     int maxTop = Integer.MIN_VALUE;
-    /** The corners of the face {@link #ambientOcclusion} looked at last. */
-    private int aoX, aoY, aoZ, aoFace = -1;
-    private double ao00, ao10, ao01, ao11;
 
     private LodTerrain(ServerLevel level, int minCx, int minCz, int chunksX, int chunksZ) {
         this.level = level;
@@ -480,6 +477,9 @@ public final class LodTerrain {
         boolean water, deep;
         double waterT;
         int waterX, waterY, waterZ;
+        /** The corners of the face {@link #ambientOcclusion} looked at last for this hit. */
+        private int aoX, aoY, aoZ, aoFace = -1;
+        private double ao00, ao10, ao01, ao11;
     }
 
     /**
@@ -639,19 +639,19 @@ public final class LodTerrain {
      */
     double ambientOcclusion(Hit hit) {
         // The corners only depend on the face, and the samples of a pixel and its neighbours often hit the same one.
-        if (hit.fx != aoX || hit.fy != aoY || hit.fz != aoZ || hit.face != aoFace) {
+        if (hit.fx != hit.aoX || hit.fy != hit.aoY || hit.fz != hit.aoZ || hit.face != hit.aoFace) {
             int[] n = LodBlocks.NORMALS[hit.face];
             // In-face axes matching (a, b): X faces (z, y), Y faces (x, z), Z faces (x, y).
             int[] ua = n[0] != 0 ? AXIS_Z : AXIS_X;
             int[] ub = n[1] != 0 ? AXIS_Z : AXIS_Y;
-            ao00 = corner(hit, ua, ub, -1, -1);
-            ao10 = corner(hit, ua, ub, 1, -1);
-            ao01 = corner(hit, ua, ub, -1, 1);
-            ao11 = corner(hit, ua, ub, 1, 1);
-            aoX = hit.fx; aoY = hit.fy; aoZ = hit.fz; aoFace = hit.face;
+            hit.ao00 = corner(hit, ua, ub, -1, -1);
+            hit.ao10 = corner(hit, ua, ub, 1, -1);
+            hit.ao01 = corner(hit, ua, ub, -1, 1);
+            hit.ao11 = corner(hit, ua, ub, 1, 1);
+            hit.aoX = hit.fx; hit.aoY = hit.fy; hit.aoZ = hit.fz; hit.aoFace = hit.face;
         }
         double a = hit.a, b = hit.b;
-        return (ao00 * (1 - a) + ao10 * a) * (1 - b) + (ao01 * (1 - a) + ao11 * a) * b;
+        return (hit.ao00 * (1 - a) + hit.ao10 * a) * (1 - b) + (hit.ao01 * (1 - a) + hit.ao11 * a) * b;
     }
 
     private double corner(Hit hit, int[] ua, int[] ub, int sa, int sb) {
