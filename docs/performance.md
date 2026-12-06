@@ -23,8 +23,11 @@ queue is done.
 
 ## Staying out of the way
 
-- **CPU budget:** the render thread uses at most `renderCpuShare` of one core (default 25%). It works in slices of a
-  few milliseconds and sleeps in between, while building geometry, drawing and shading.
+- **CPU budget:** a render uses at most `renderCpuShare` cores' worth of CPU (default 0.25, a quarter of one core).
+  It works in slices of a few milliseconds and sleeps in between, while building geometry, drawing and shading.
+  Above 1, the shaders split their work across that many threads, rounded up and at most the host's cores, and the
+  share is divided between them. Building geometry, drawing and the realistic shader's lighting pass stay on one
+  thread.
 - **Backing off:** if a server tick takes longer than 25 ms, or starts more than 30 ms late (for example because of
   garbage collection or world generation), the render and the chunk loader pause for a second.
 - **Gradual chunk loading:** new chunk requests are only made while the server keeps up. A saved chunk arrives within

@@ -52,7 +52,7 @@ Every post is an embed with the picture, the camera name, its coordinates and di
 | `shader` | `"simple"` | `simple`, `realistic` or `none`. See [Shaders](shader.md). |
 | `shaderSettings` | | Settings of the simple shader. See [Shaders](shader.md#settings-1). |
 | `realisticSettings` | | Settings of the realistic shader (exposure, night brightness, clouds…). See [Shaders](shader.md#settings). |
-| `renderCpuShare` | `0.25` | How much of one CPU core a render may use (0.05–1.0). See [Performance](performance.md). |
+| `renderCpuShare` | `0.25` | How many CPU cores' worth a render may use (0.05–64). Above 1, shading runs on several threads. See [Performance](performance.md). |
 | `fullSpeedWhenEmpty` | `true` | While no players are online, building, drawing and shading ignore `renderCpuShare` and don't pause for slow ticks. Turn it off if other servers share the host's CPU. See [Performance](performance.md#nobody-online). |
 | `imageFormat` | `"jpg"` | `jpg` or `png`. JPEGs keep full colour resolution (4:4:4), so block edges stay crisp. At 1080p a JPEG is usually 0.6–1 MB, a PNG 3–4 MB. |
 | `jpegQuality` | `0.9` | JPEG quality (0.1–1.0). |

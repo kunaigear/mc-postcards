@@ -23,6 +23,7 @@ import org.joml.Vector3d;
 
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.util.function.IntConsumer;
 
 /**
  * The "realistic" shader: relights the frame from the {@link GBuffer} in high dynamic range, in the style of
@@ -133,47 +134,55 @@ final class RealisticShader {
         // Pass 1: positions and shadows for every opaque pixel.
         float[] dist = new float[n], shadow = new float[n], vdx = new float[n], vdy = new float[n], vdz = new float[n];
         byte[] mat = new byte[n];
-        BlockState lastState = null;
-        int lastMat = SOLID;
-        double[] ray = new double[3];
-        Vector3d tmp = new Vector3d();
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                // The sample the G-buffer kept the opaque surface at (the centre one if there is none).
-                int os = gb.hasOpaque(i) ? gb.opaqueSample[i] : gb.centre;
-                int fbX = x * scale + os % scale, fbY = (h - 1 - y) * scale + os / scale;
-                rays.through((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, ray);
-                vdx[i] = (float) ray[0]; vdy[i] = (float) ray[1]; vdz[i] = (float) ray[2];
-                // An opaque surface drawn without depth leaves the background showing there.
-                if (!gb.hasOpaque(i) || (bgMask[i] >> os & 1) != 0) {
-                    dist[i] = Float.POSITIVE_INFINITY;
-                    continue;
+        Parallel.rows(h, () -> new IntConsumer() {
+            // Not the local: that one is cleared below to free the buffer.
+            final double[] depthBuffer = f.framebuffer().getDepthBuffer();
+            final ChunkMeshCache.FastBlockGetter blocks = new ChunkMeshCache.FastBlockGetter(level);
+            final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            final LightBlockers.View view = blockers.view();
+            final double[] ray = new double[3];
+            final Vector3d tmp = new Vector3d();
+            BlockState lastState = null;
+            int lastMat = SOLID;
+
+            @Override
+            public void accept(int y) {
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    // The sample the G-buffer kept the opaque surface at (the centre one if there is none).
+                    int os = gb.hasOpaque(i) ? gb.opaqueSample[i] : gb.centre;
+                    int fbX = x * scale + os % scale, fbY = (h - 1 - y) * scale + os / scale;
+                    rays.through((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, ray);
+                    vdx[i] = (float) ray[0]; vdy[i] = (float) ray[1]; vdz[i] = (float) ray[2];
+                    // An opaque surface drawn without depth leaves the background showing there.
+                    if (!gb.hasOpaque(i) || (bgMask[i] >> os & 1) != 0) {
+                        dist[i] = Float.POSITIVE_INFINITY;
+                        continue;
+                    }
+                    // Through the frame's own matrices: they're in floats, so far from the origin their eye isn't quite cam.
+                    tmp.set((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, depthBuffer[fbY * fbW + fbX]);
+                    f.inverseViewProjection().transformProject(tmp);
+                    double ox = tmp.x, oy = tmp.y, oz = tmp.z;
+                    dist[i] = (float) Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
+                    int np = gb.normal[i];
+                    double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
+                    if (nx * vdx[i] + ny * vdy[i] + nz * vdz[i] > 0) { nx = -nx; ny = -ny; nz = -nz; }
+                    BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
+                    int m;
+                    if (state.isAir()) {
+                        m = leavesAround(view, ox, oy, oz) ? LEAVES : SOLID;
+                    } else {
+                        if (state != lastState) { lastState = state; lastMat = material(state); }
+                        m = lastMat;
+                    }
+                    mat[i] = (byte) m;
+                    if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
+                    double ndl = nx * lx + ny * ly + nz * lz;
+                    if (ndl <= 0 && m == SOLID) continue;
+                    shadow[i] = (float) transmittanceToLight(view, ox + nx * 0.03, oy + ny * 0.03, oz + nz * 0.03, lx, ly, lz, maxY);
                 }
-                // Through the frame's own matrices: they're in floats, so far from the origin their eye isn't quite cam.
-                tmp.set((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, depth[fbY * fbW + fbX]);
-                f.inverseViewProjection().transformProject(tmp);
-                double ox = tmp.x, oy = tmp.y, oz = tmp.z;
-                dist[i] = (float) Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
-                int np = gb.normal[i];
-                double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
-                if (nx * vdx[i] + ny * vdy[i] + nz * vdz[i] > 0) { nx = -nx; ny = -ny; nz = -nz; }
-                BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
-                int m;
-                if (state.isAir()) {
-                    m = leavesAround(blockers, ox, oy, oz) ? LEAVES : SOLID;
-                } else {
-                    if (state != lastState) { lastState = state; lastMat = material(state); }
-                    m = lastMat;
-                }
-                mat[i] = (byte) m;
-                if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
-                double ndl = nx * lx + ny * ly + nz * lz;
-                if (ndl <= 0 && m == SOLID) continue;
-                shadow[i] = (float) transmittanceToLight(blockers, ox + nx * 0.03, oy + ny * 0.03, oz + nz * 0.03, lx, ly, lz, maxY);
             }
-        }
+        });
 
         // The rest needs only the background samples: free the depth buffer, it's large at 4K.
         depth = null;
@@ -181,7 +190,7 @@ final class RealisticShader {
 
         // Pass 2: soften the shadows (depth-aware blur), so edges look like a real sun's penumbra.
         int radius = (int) Math.round(Math.max(1, w / 1300.0) * st.shadowSoftness);
-        if (radius > 0) shadow = softenShadows(shadow, dist, w, h, radius);
+        if (radius > 0) softenShadows(shadow, dist, w, h, radius);
         float[] occlusion = ambientOcclusion(dist, vdx, vdy, vdz, gb, mat, w, h, f.sampleAngle() * scale);
 
         // Clouds behind everything that isn't solid near terrain, at half resolution (they're soft anyway).
@@ -373,8 +382,7 @@ final class RealisticShader {
         for (int i = 0; i < mask.length; i++) mask[i] /= q * q;
         int samples = 40;
         double decay = 0.965, sx = sunX / q - 0.5, sy = sunY / q - 0.5;
-        for (int y = 0; y < bh; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(bh, () -> y -> {
             for (int x = 0; x < bw; x++) {
                 double stepX = (sx - x) / samples * 0.95, stepY = (sy - y) / samples * 0.95;
                 double px = x, py = y, sum = 0, wt = 1, wsum = 0;
@@ -388,11 +396,10 @@ final class RealisticShader {
                 }
                 rays[y * bw + x] = (float) (sum / wsum);
             }
-        }
+        });
         // Stronger with a low sun (a longer path through the haze) and in hazy weather.
         double k = 0.016 * st.sunRays * st.haze * (1 + 1.5 * overcast) * (1 + 2 * (1 - smoothstep(0.05, 0.4, ly))) * visible;
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(h, () -> y -> {
             double fy = Math.clamp((y + 0.5) / q - 0.5, 0, bh - 1);
             int y0 = (int) fy, y1 = Math.min(bh - 1, y0 + 1);
             double ty = fy - y0;
@@ -409,7 +416,7 @@ final class RealisticShader {
                 double a = ray * phase * k * (1 - 0.6 * open[i]);
                 r[i] += (float) (lightIrr[0] * a); g[i] += (float) (lightIrr[1] * a); b[i] += (float) (lightIrr[2] * a);
             }
-        }
+        });
     }
 
     /**
@@ -860,8 +867,7 @@ final class RealisticShader {
      */
     private static short[] backgroundSamples(double[] depth, int w, int h, int fbW, int scale) {
         short[] mask = new short[w * h];
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(h, () -> y -> {
             int fbY = (h - 1 - y) * scale;
             for (int x = 0; x < w; x++) {
                 int m = 0;
@@ -871,7 +877,7 @@ final class RealisticShader {
                 }
                 mask[y * w + x] = (short) m;
             }
-        }
+        });
         return mask;
     }
 
@@ -902,7 +908,7 @@ final class RealisticShader {
      * Whether a point in the air is on a leaf block sticking out of its block ({@link BushyLeaves}): there's a leaf
      * block among all 26 neighbours, since the planes' corners cross block edges.
      */
-    private static boolean leavesAround(LightBlockers blockers, double x, double y, double z) {
+    private static boolean leavesAround(LightBlockers.View blockers, double x, double y, double z) {
         int bx = Mth.floor(x), by = Mth.floor(y), bz = Mth.floor(z);
         for (int dx = -1; dx <= 1; dx++) {
             for (int dy = -1; dy <= 1; dy++) {
@@ -952,7 +958,7 @@ final class RealisticShader {
      * Fraction of light reaching a point (voxel walk; leaves let some light through). A point inside a leaf block
      * (an inner face, seen through the gaps of the leaves) gets the light through that block too.
      */
-    private static double transmittanceToLight(LightBlockers blockers, double ox, double oy, double oz,
+    private static double transmittanceToLight(LightBlockers.View blockers, double ox, double oy, double oz,
                                                double dx, double dy, double dz, int maxY) {
         int x = Mth.floor(ox), y = Mth.floor(oy), z = Mth.floor(oz);
         int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
@@ -1015,8 +1021,7 @@ final class RealisticShader {
         }
         float[] ao = new float[m];
         double r2 = AO_RADIUS * AO_RADIUS;
-        for (int y = 0; y < hh; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(hh, () -> y -> {
             for (int x = 0; x < hw; x++) {
                 int j = y * hw + x;
                 if (!Float.isFinite(hd[j])) { ao[j] = 1; continue; }
@@ -1036,12 +1041,11 @@ final class RealisticShader {
                 }
                 ao[j] = (float) Math.max(0.4, 1 - 2.0 * sum / AO_SAMPLES);
             }
-        }
-        ao = softenShadows(ao, hd, hw, hh, 2);
+        });
+        softenShadows(ao, hd, hw, hh, 2);
         // Back to full resolution, from the low-resolution neighbours at a similar distance.
         float[] out = new float[w * h];
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(h, () -> y -> {
             for (int x = 0; x < w; x++) {
                 int i = y * w + x;
                 float d = dist[i];
@@ -1068,7 +1072,7 @@ final class RealisticShader {
                 }
                 out[i] = wsum > 1e-6 ? (float) (sum / wsum) : 1;
             }
-        }
+        });
         return out;
     }
 
@@ -1082,8 +1086,8 @@ final class RealisticShader {
         for (int k = -r; k <= r; k++) tent[k + r] = 1 - Math.abs(k) / (r + 1.0);
         for (int pass = 0; pass < 2; pass++) {
             float[] src = pass == 0 ? shadow : tmp, dst = pass == 0 ? tmp : out;
-            for (int y = 0; y < h; y++) {
-                Throttle.checkpoint();
+            boolean across = pass == 0;
+            Parallel.rows(h, () -> y -> {
                 for (int x = 0; x < w; x++) {
                     int i = y * w + x;
                     float di = dist[i];
@@ -1092,13 +1096,13 @@ final class RealisticShader {
                     float v = src[i];
                     boolean same = v == 0 || v == 1;
                     for (int k = -r; k <= r && same; k++) {
-                        int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                        int xx = across ? x + k : x, yy = across ? y : y + k;
                         if (xx >= 0 && yy >= 0 && xx < w && yy < h) same = src[yy * w + xx] == v;
                     }
                     if (same) { dst[i] = v; continue; }
                     double sum = 0, wsum = 0, near = 1 / (0.03 * di + 0.05);
                     for (int k = -r; k <= r; k++) {
-                        int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                        int xx = across ? x + k : x, yy = across ? y : y + k;
                         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
                         int j = yy * w + xx;
                         float dj = dist[j];
@@ -1110,7 +1114,7 @@ final class RealisticShader {
                     }
                     dst[i] = wsum > 0 ? (float) (sum / wsum) : src[i];
                 }
-            }
+            });
         }
         return out;
     }
@@ -1133,13 +1137,12 @@ final class RealisticShader {
         }
         // Adapt only partly to each scene, like the eye: a dark forest stays a little darker than an open field,
         // but nights and caves still get brightened enough to see (up to maxExposure).
-        double exposure = Math.clamp(0.10 / Math.pow(avg, 0.85) / Math.pow(0.05, 0.15), 0.45, st.maxExposure);
+        double metered = Math.clamp(0.10 / Math.pow(avg, 0.85) / Math.pow(0.05, 0.15), 0.45, st.maxExposure);
         // Highlight protection: keep the brightest tenth of the picture (often the sky at sunset) out of the range
-        // where the tone curve washes colours out to white.
+        // where the tone curve washes colours out to white, and small, very bright areas too, such as the ground
+        // around torches at night.
         double[] bright = percentiles(r, g, b, 0.9, 0.995);
-        exposure = Math.min(exposure, 0.8 / Math.max(bright[0], 1e-6));
-        // ...and for small, very bright areas, such as the ground around torches at night.
-        exposure = Math.min(exposure, 3.2 / Math.max(bright[1], 1e-6)) * st.exposure;
+        double exposure = Math.min(Math.min(metered, 0.8 / Math.max(bright[0], 1e-6)), 3.2 / Math.max(bright[1], 1e-6)) * st.exposure;
         // How much of a night scene this is, for night vision below.
         double night = smoothstep(3.5, 12, exposure);
         io.github.kunaigear.postcards.Postcards.LOGGER.debug("Realistic shader: average luminance {}, exposure {}",
@@ -1191,37 +1194,38 @@ final class RealisticShader {
         }
 
         double cx = w / 2.0, cy = h / 2.0, maxR = Math.sqrt(cx * cx + cy * cy);
-        double[] c = new double[3];
         AgX agx = new AgX(st.saturation, st.contrast);
         // Darkening by the squared distance from the centre (1 = a corner).
         Curve vignette = new Curve(4096, 1, d2 -> 1 - st.vignette * Math.pow(d2, 1.2));
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                int bi = Math.min(bh - 1, y / q) * bw + Math.min(bw - 1, x / q);
-                c[0] = r[i] * exposure + br[bi] * st.bloom;
-                c[1] = g[i] * exposure + bgn[bi] * st.bloom;
-                c[2] = b[i] * exposure + bb[bi] * st.bloom;
-                if (st.clarity > 0) {
-                    double lum = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
-                    double f = CLARITY.at(Math.clamp((fastLog(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45) + 0.45);
-                    c[0] *= f; c[1] *= f; c[2] *= f;
+        Parallel.rows(h, () -> {
+            double[] c = new double[3];
+            return y -> {
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    int bi = Math.min(bh - 1, y / q) * bw + Math.min(bw - 1, x / q);
+                    c[0] = r[i] * exposure + br[bi] * st.bloom;
+                    c[1] = g[i] * exposure + bgn[bi] * st.bloom;
+                    c[2] = b[i] * exposure + bb[bi] * st.bloom;
+                    if (st.clarity > 0) {
+                        double lum = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
+                        double f = CLARITY.at(Math.clamp((fastLog(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45) + 0.45);
+                        c[0] *= f; c[1] *= f; c[2] *= f;
+                    }
+                    if (night > 0) {
+                        double lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                        double k = 0.6 * night * (1 - smoothstep(0.02, 0.3, lum));
+                        c[0] += (lum * 0.72 - c[0]) * k;
+                        c[1] += (lum * 0.92 - c[1]) * k;
+                        c[2] += (lum * 1.35 - c[2]) * k;
+                    }
+                    agx.apply(c);
+                    double dx = (x - cx) / maxR, dy = (y - cy) / maxR;
+                    double v = vignette.at(Math.min(1, dx * dx + dy * dy));
+                    // From here on r, g, b hold the finished picture (sRGB, 0-1).
+                    r[i] = (float) SRGB.at(c[0] * v); g[i] = (float) SRGB.at(c[1] * v); b[i] = (float) SRGB.at(c[2] * v);
                 }
-                if (night > 0) {
-                    double lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                    double k = 0.6 * night * (1 - smoothstep(0.02, 0.3, lum));
-                    c[0] += (lum * 0.72 - c[0]) * k;
-                    c[1] += (lum * 0.92 - c[1]) * k;
-                    c[2] += (lum * 1.35 - c[2]) * k;
-                }
-                agx.apply(c);
-                double dx = (x - cx) / maxR, dy = (y - cy) / maxR;
-                double v = vignette.at(Math.min(1, dx * dx + dy * dy));
-                // From here on r, g, b hold the finished picture (sRGB, 0-1).
-                r[i] = (float) SRGB.at(c[0] * v); g[i] = (float) SRGB.at(c[1] * v); b[i] = (float) SRGB.at(c[2] * v);
-            }
-        }
+            };
+        });
         sharpen(px, r, g, b, w, h, st.sharpness);
     }
 
@@ -1232,36 +1236,37 @@ final class RealisticShader {
      */
     private static void sharpen(int[] px, float[] r, float[] g, float[] b, int w, int h, double sharpness) {
         float[][] ch = {r, g, b};
-        float[] dither = new float[w], out = new float[w];
-        int[][] q = new int[3][w];
         float k = (float) (-0.2 * sharpness);
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            int up = Math.max(0, y - 1) * w, down = Math.min(h - 1, y + 1) * w, row = y * w;
-            int hy = y * 668265263 + 7 * 1274126177;
-            for (int x = 0; x < w; x++) {
-                int hsh = x * 374761393 + hy;
-                hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
-                hsh ^= hsh >>> 16;
-                dither[x] = ((hsh & 0x7FFFFFFF) * (1f / 0x7FFFFFFF) - 0.5f) * (1f / 255);
-            }
-            for (int c = 0; c < 3; c++) {
-                float[] a = ch[c];
-                if (sharpness > 0 && w > 2) {
-                    for (int x = 1; x < w - 1; x++) {
-                        out[x] = cas(a[row + x], a[up + x], a[down + x], a[row + x + 1], a[row + x - 1], k);
-                    }
-                    out[0] = cas(a[row], a[up], a[down], a[row + 1], a[row], k);
-                    out[w - 1] = cas(a[row + w - 1], a[up + w - 1], a[down + w - 1], a[row + w - 1], a[row + w - 2], k);
-                } else {
-                    System.arraycopy(a, row, out, 0, w);
+        Parallel.rows(h, () -> {
+            float[] dither = new float[w], out = new float[w];
+            int[][] q = new int[3][w];
+            return y -> {
+                int up = Math.max(0, y - 1) * w, down = Math.min(h - 1, y + 1) * w, row = y * w;
+                int hy = y * 668265263 + 7 * 1274126177;
+                for (int x = 0; x < w; x++) {
+                    int hsh = x * 374761393 + hy;
+                    hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
+                    hsh ^= hsh >>> 16;
+                    dither[x] = ((hsh & 0x7FFFFFFF) * (1f / 0x7FFFFFFF) - 0.5f) * (1f / 255);
                 }
-                int[] qc = q[c];
-                for (int x = 0; x < w; x++) qc[x] = (int) (Math.min(Math.max(out[x] + dither[x], 0f), 1f) * 255 + 0.5f);
-            }
-            int[] q0 = q[0], q1 = q[1], q2 = q[2];
-            for (int x = 0; x < w; x++) px[row + x] = 0xFF000000 | q0[x] << 16 | q1[x] << 8 | q2[x];
-        }
+                for (int c = 0; c < 3; c++) {
+                    float[] a = ch[c];
+                    if (sharpness > 0 && w > 2) {
+                        for (int x = 1; x < w - 1; x++) {
+                            out[x] = cas(a[row + x], a[up + x], a[down + x], a[row + x + 1], a[row + x - 1], k);
+                        }
+                        out[0] = cas(a[row], a[up], a[down], a[row + 1], a[row], k);
+                        out[w - 1] = cas(a[row + w - 1], a[up + w - 1], a[down + w - 1], a[row + w - 1], a[row + w - 2], k);
+                    } else {
+                        System.arraycopy(a, row, out, 0, w);
+                    }
+                    int[] qc = q[c];
+                    for (int x = 0; x < w; x++) qc[x] = (int) (Math.min(Math.max(out[x] + dither[x], 0f), 1f) * 255 + 0.5f);
+                }
+                int[] q0 = q[0], q1 = q[1], q2 = q[2];
+                for (int x = 0; x < w; x++) px[row + x] = 0xFF000000 | q0[x] << 16 | q1[x] << 8 | q2[x];
+            };
+        });
     }
 
     /** One channel of {@link #sharpen}: the pixel and its four neighbours; {@code k}: -0.2 x sharpness. */
@@ -1529,18 +1534,20 @@ final class RealisticShader {
         void prepareHaze(ViewRays rays, int w, int h) {
             hazeW = w / HAZE_CELL + 2;
             int rows = h / HAZE_CELL + 2;
-            hazeLight = new float[hazeW * rows * 3];
-            double[] d = new double[3], c = new double[3];
-            for (int gy = 0; gy < rows; gy++) {
-                Throttle.checkpoint();
-                for (int gx = 0; gx < hazeW; gx++) {
-                    rays.through((gx * HAZE_CELL + 0.5) / w * 2 - 1, 1 - (gy * HAZE_CELL + 0.5) / h * 2, d);
-                    double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
-                    radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, c);
-                    int o = (gy * hazeW + gx) * 3;
-                    hazeLight[o] = (float) c[0]; hazeLight[o + 1] = (float) c[1]; hazeLight[o + 2] = (float) c[2];
-                }
-            }
+            float[] hazeLight = this.hazeLight = new float[hazeW * rows * 3];
+            int hazeW = this.hazeW;
+            Parallel.rows(rows, () -> {
+                double[] d = new double[3], c = new double[3];
+                return gy -> {
+                    for (int gx = 0; gx < hazeW; gx++) {
+                        rays.through((gx * HAZE_CELL + 0.5) / w * 2 - 1, 1 - (gy * HAZE_CELL + 0.5) / h * 2, d);
+                        double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
+                        radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, c);
+                        int o = (gy * hazeW + gx) * 3;
+                        hazeLight[o] = (float) c[0]; hazeLight[o + 1] = (float) c[1]; hazeLight[o + 2] = (float) c[2];
+                    }
+                };
+            });
         }
 
         /** The haze's light in front of pixel (x, y). */
@@ -1605,30 +1612,32 @@ final class RealisticShader {
             int cell = cloudCell = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080))));
             cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
-            double[] d = new double[3];
-            for (int y = 0; y < cloudH; y++) {
-                Throttle.checkpoint();
-                for (int x = 0; x < cloudW; x++) {
-                    int o = (y * cloudW + x) * 4;
-                    // Not needed where the cell's pixels are all solid terrain, closer than where it fades into the sky.
-                    boolean needed = false;
-                    for (int j = 0; j < cell && !needed; j++) {
-                        for (int i = 0; i < cell && !needed; i++) {
-                            int p = Math.min(h - 1, y * cell + j) * w + Math.min(w - 1, x * cell + i);
-                            needed = !(dist[p] < fadeStart) || bgMask[p] != 0;
+            int cloudW = this.cloudW;
+            Parallel.rows(cloudH, () -> {
+                double[] d = new double[3], cl = new double[4];
+                return y -> {
+                    for (int x = 0; x < cloudW; x++) {
+                        int o = (y * cloudW + x) * 4;
+                        // Not needed where the cell's pixels are all solid terrain, closer than where it fades into the sky.
+                        boolean needed = false;
+                        for (int j = 0; j < cell && !needed; j++) {
+                            for (int i = 0; i < cell && !needed; i++) {
+                                int p = Math.min(h - 1, y * cell + j) * w + Math.min(w - 1, x * cell + i);
+                                needed = !(dist[p] < fadeStart) || bgMask[p] != 0;
+                            }
                         }
+                        if (!needed) { c[o + 3] = -1; continue; }
+                        double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
+                        rays.through(ndcX, ndcY, d);
+                        double dx = d[0], dy = d[1], dz = d[2];
+                        if (dy <= 0.005) { c[o + 3] = 1; continue; }
+                        // Interleaved gradient noise: a dither that blurs out evenly.
+                        double ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
+                        cloud(dx, dy, dz, CLOUD_STEPS, ign, cl);
+                        c[o] = (float) cl[0]; c[o + 1] = (float) cl[1]; c[o + 2] = (float) cl[2]; c[o + 3] = (float) cl[3];
                     }
-                    if (!needed) { c[o + 3] = -1; continue; }
-                    double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
-                    rays.through(ndcX, ndcY, d);
-                    double dx = d[0], dy = d[1], dz = d[2];
-                    if (dy <= 0.005) { c[o + 3] = 1; continue; }
-                    // Interleaved gradient noise: a dither that blurs out evenly.
-                    double ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
-                    cloud(dx, dy, dz, CLOUD_STEPS, ign, cl);
-                    c[o] = (float) cl[0]; c[o + 1] = (float) cl[1]; c[o + 2] = (float) cl[2]; c[o + 3] = (float) cl[3];
-                }
-            }
+                };
+            });
             cloudLight = blurClouds(c, cloudW, cloudH);
         }
 
