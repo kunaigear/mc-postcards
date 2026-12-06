@@ -31,6 +31,7 @@ public final class Postcards {
     private static Postcards instance;
     private static volatile long lastTickNanos;
     private static volatile long busyUntilNanos;
+    private static volatile boolean fullSpeed;
     private static long tickStartNanos;
     private static long previousTickStartNanos;
 
@@ -63,6 +64,11 @@ public final class Postcards {
      */
     public static boolean serverBusy() {
         return System.nanoTime() < busyUntilNanos;
+    }
+
+    /** True while nobody is online and {@code fullSpeedWhenEmpty} is on: the render thread then runs unthrottled. */
+    public static boolean fullSpeed() {
+        return fullSpeed;
     }
 
     /**
@@ -118,6 +124,7 @@ public final class Postcards {
     }
 
     public void tickEnded(MinecraftServer server) {
+        fullSpeed = config.fullSpeedWhenEmpty && server.getPlayerCount() == 0;
         if (queue != null) queue.tick(server);
         long end = System.nanoTime();
         lastTickNanos = end - tickStartNanos;

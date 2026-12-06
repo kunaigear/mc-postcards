@@ -68,10 +68,10 @@ The report is printed at the end and saved in `run/benchmark/reports/`. It has o
 
 Next to each report is a `.csv` with one line per render, which also has the render thread's CPU time per stage.
 
-Every run uses the same scene and settings, with the build's default config minus the daily schedule, at noon in
-clear weather. Compare runs on the same machine and limits. The distant-terrain cache starts empty, so the first
-render of each camera reads the distant terrain from disk and the other two shaders read it from memory. Each
-round of `-PbenchRounds` starts with an empty cache again.
+Every run uses the same scene and settings, with the build's default config minus the daily schedule and with
+`fullSpeedWhenEmpty` off (nobody joins), at noon in clear weather. Compare runs on the same machine and limits. The
+distant-terrain cache starts empty, so the first render of each camera reads the distant terrain from disk and the
+other two shaders read it from memory. Each round of `-PbenchRounds` starts with an empty cache again.
 
 | Property | Default | What it does |
 |---|---|---|

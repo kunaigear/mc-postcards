@@ -148,7 +148,8 @@ tasks.matching { it.name == "runBenchmark" }.configureEach {
         }
         properties.writeText(properties.readText().replace(Regex("(?m)^server-port=.*$"), "server-port=$port"))
         // The defaults of the build under test, without a daily schedule that could start renders of its own.
-        val config = mutableListOf("\"scheduleTimes\": []")
+        // Nobody joins the benchmark server, so fullSpeedWhenEmpty would turn the throttle off.
+        val config = mutableListOf("\"scheduleTimes\": []", "\"fullSpeedWhenEmpty\": false")
         cpuShare?.let { config += "\"renderCpuShare\": ${it.toDoubleOrNull() ?: throw GradleException("-PbenchCpuShare must be a number, not '$it'")}" }
         config += size
         // Lossless pictures for comparing pixels, never falling back to JPEG for size.

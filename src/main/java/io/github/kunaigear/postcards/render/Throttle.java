@@ -8,6 +8,7 @@ import io.github.kunaigear.postcards.Postcards;
  * <p>The render thread works in short slices and sleeps in between so that it uses at most
  * {@code cpuShare} of one core. While the server is struggling (a slow or late tick in the last second)
  * it pauses entirely, so a busy server always wins. Sleeping also lowers the allocation rate, so garbage collections happen less often.
+ * While nobody is online (and {@code fullSpeedWhenEmpty} is on) it doesn't sleep at all.
  */
 public final class Throttle {
     private static final ThreadLocal<Throttle> CURRENT = new ThreadLocal<>();
@@ -43,6 +44,13 @@ public final class Throttle {
     }
 
     private void check() {
+        if (Postcards.fullSpeed()) {
+            // Without a sleep, nothing else here notices RenderQueue.shutdown()'s interrupt.
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Render cancelled");
+            // Otherwise the first slice after a player joins would sleep off all the work done while empty.
+            sliceStart = System.nanoTime();
+            return;
+        }
         long worked = System.nanoTime() - sliceStart;
         boolean busy = Postcards.serverBusy();
         if (worked < SLICE_NANOS && !busy) return;

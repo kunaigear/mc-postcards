@@ -33,6 +33,17 @@ queue is done.
   rest of a camera's chunks once the server has been busy three times while they load. While the server is busy,
   one chunk per second is still requested, so a permanently busy server finishes eventually.
 
+### Nobody online
+
+The CPU budget and backing off are there to protect players. While nobody is online, building geometry, drawing
+and shading use a full core and don't pause for slow ticks. Loading chunks and reading distant terrain still back off
+as usual: they share the server's chunk loading and disk access, so pushing harder while it's behind doesn't make
+them finish sooner. The check runs every tick, so a player who joins mid-render gets the throttled render within a
+tick.
+
+The mod can only see its own players. If other servers or services share the host's CPU, set `fullSpeedWhenEmpty`
+to `false`.
+
 ## Measurements
 
 These come from an emulated small host: 2 CPU cores, 3 GB heap and 200 mobs in force-loaded chunks. Each test
