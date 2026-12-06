@@ -10,16 +10,15 @@ import io.github.kunaigear.postcards.config.PostcardsConfig;
 import io.github.kunaigear.postcards.render.LodCache;
 import io.github.kunaigear.postcards.render.RenderQueue;
 import io.github.kunaigear.postcards.webhook.WebhookSender;
-import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.ArgumentBuilder;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
-import net.fabricmc.fabric.api.permission.v1.PermissionPredicates;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -30,7 +29,6 @@ import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.permissions.PermissionLevel;
@@ -58,6 +56,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
 /**
  * Every player owns one personal camera named after them. Higher permission tiers may add named cameras.
@@ -78,15 +77,15 @@ public final class CameraCommands {
     /** Field of view range, the same as Minecraft's own FOV slider. */
     private static final int MIN_FOV = 30, MAX_FOV = 110;
 
-    private static final Identifier PERM_USE = perm("command.use");
+    private static final String PERM_USE = "command.use";
     /** Preview renders of your own cameras. Everyone. */
-    private static final Identifier PERM_TEST = perm("command.test");
+    private static final String PERM_TEST = "command.test";
     /** Up to {@code namedCameraLimit} extra named cameras. */
-    private static final Identifier PERM_NAMED = perm("camera.named");
+    private static final String PERM_NAMED = "camera.named";
     /** Any number of named cameras. */
-    private static final Identifier PERM_UNLIMITED = perm("camera.unlimited");
+    private static final String PERM_UNLIMITED = "camera.unlimited";
     /** Manage everyone's cameras, webhooks, runall, reload. */
-    private static final Identifier PERM_ADMIN = perm("admin");
+    private static final String PERM_ADMIN = "admin";
 
     private static final PermissionLevel LEVEL_NAMED = PermissionLevel.GAMEMASTERS;  // op level 2
     private static final PermissionLevel LEVEL_ADMIN = PermissionLevel.ADMINS;       // op level 3
@@ -95,17 +94,25 @@ public final class CameraCommands {
     private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("EEE HH:mm z", Locale.ENGLISH);
     private static final Map<UUID, Instant> lastTest = new HashMap<>();
 
+    /** The loader's permission check: a permission mod's answer for the node, or else the op level. */
+    public interface Permissions {
+        boolean check(CommandSourceStack src, String node, PermissionLevel fallback);
+    }
+
+    private static Permissions permissions;
+
     private CameraCommands() {}
 
-    private static Identifier perm(String path) {
-        return Identifier.fromNamespaceAndPath(Postcards.MOD_ID, path);
+    private static Predicate<CommandSourceStack> require(String node, PermissionLevel fallback) {
+        return src -> permissions.check(src, node, fallback);
     }
 
     // ================================================================== registration
 
-    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
-        dispatcher.register(Commands.literal(COMMAND)
-                .requires(PermissionPredicates.<CommandSourceStack>require(PERM_USE, PermissionLevel.ALL))
+    public static LiteralCommandNode<CommandSourceStack> build(Permissions loaderPermissions) {
+        permissions = loaderPermissions;
+        return Commands.literal(COMMAND)
+                .requires(require(PERM_USE, PermissionLevel.ALL))
                 .executes(CameraCommands::help)
                 .then(Commands.literal("set")
                         .executes(ctx -> setFromView(ctx, null))
@@ -122,7 +129,7 @@ public final class CameraCommands {
                 .then(optionalName(Commands.literal("info"), CameraCommands::suggestAll, CameraCommands::info, false))
                 .then(optionalName(Commands.literal("remove"), CameraCommands::suggestManageable, CameraCommands::remove, true))
                 .then(optionalName(Commands.literal("test")
-                                .requires(PermissionPredicates.<CommandSourceStack>require(PERM_TEST, PermissionLevel.ALL)),
+                                .requires(require(PERM_TEST, PermissionLevel.ALL)),
                         CameraCommands::suggestManageable, CameraCommands::test, true))
                 .then(Commands.literal("fov")
                         .then(optionalName(Commands.literal("default"), CameraCommands::suggestManageable,
@@ -140,17 +147,18 @@ public final class CameraCommands {
                         .then(optionalName(Commands.literal("default"), CameraCommands::suggestManageable,
                                 (ctx, cam) -> setShader(ctx, cam, null), true)))
                 .then(Commands.literal("webhook")
-                        .requires(PermissionPredicates.<CommandSourceStack>require(PERM_ADMIN, LEVEL_ADMIN))
+                        .requires(require(PERM_ADMIN, LEVEL_ADMIN))
                         .then(nameArg(CameraCommands::suggestAll)
                                 .then(Commands.literal("default").executes(ctx -> setWebhook(ctx, null)))
                                 .then(Commands.argument("url", StringArgumentType.greedyString())
                                         .executes(ctx -> setWebhook(ctx, StringArgumentType.getString(ctx, "url"))))))
                 .then(Commands.literal("runall")
-                        .requires(PermissionPredicates.<CommandSourceStack>require(PERM_ADMIN, LEVEL_ADMIN))
+                        .requires(require(PERM_ADMIN, LEVEL_ADMIN))
                         .executes(CameraCommands::runAll))
                 .then(Commands.literal("reload")
-                        .requires(PermissionPredicates.<CommandSourceStack>require(PERM_ADMIN, LEVEL_ADMIN))
-                        .executes(CameraCommands::reload)));
+                        .requires(require(PERM_ADMIN, LEVEL_ADMIN))
+                        .executes(CameraCommands::reload))
+                .build();
     }
 
     private static RequiredArgumentBuilder<CommandSourceStack, String> nameArg(SuggestionProvider<CommandSourceStack> suggestions) {
@@ -520,13 +528,13 @@ public final class CameraCommands {
     // ================================================================== permissions
 
     private static boolean isAdmin(CommandSourceStack src) {
-        return src.checkPermission(PERM_ADMIN, LEVEL_ADMIN);
+        return permissions.check(src, PERM_ADMIN, LEVEL_ADMIN);
     }
 
     /** How many named cameras (besides the personal one) this source may own. */
     private static int namedLimit(CommandSourceStack src) {
-        if (src.getPlayer() == null || src.checkPermission(PERM_UNLIMITED, LEVEL_UNLIMITED)) return Integer.MAX_VALUE;
-        if (src.checkPermission(PERM_NAMED, LEVEL_NAMED)) return Postcards.get().config().namedCameraLimit;
+        if (src.getPlayer() == null || permissions.check(src, PERM_UNLIMITED, LEVEL_UNLIMITED)) return Integer.MAX_VALUE;
+        if (permissions.check(src, PERM_NAMED, LEVEL_NAMED)) return Postcards.get().config().namedCameraLimit;
         return 0;
     }
 

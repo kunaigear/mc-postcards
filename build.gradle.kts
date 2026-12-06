@@ -34,6 +34,12 @@ dependencies {
     }
 }
 
+// Code that only the Fabric mod uses. The shared code in src/main is also built into the Paper plugin (paper/).
+sourceSets.main {
+    java.srcDir("src/fabric/java")
+    resources.srcDir("src/fabric/resources")
+}
+
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(p("java_version").toInt())
     withSourcesJar()

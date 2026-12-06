@@ -27,7 +27,10 @@ day, so it changes as the world around it changes.
 | Admin | `postcards:admin` | op level 3 | manage everyone's cameras, per-camera webhooks, `runall`, `reload` |
 
 `postcards:command.test` (everyone by default) allows previews of your own cameras. Postcards uses Fabric API's
-permission API, so LuckPerms and similar mods can grant these nodes instead of op levels.
+permission API, so LuckPerms and similar mods can grant these nodes instead of op levels. On Paper the nodes
+have a dot instead of the colon, for example `postcards.camera.named`. A node set to true or false replaces the op
+level, and an unset node falls back to it. In Paper's `permissions.yml`, `default: false` leaves the node unset, so
+deny it through a permission plugin instead.
 
 ## Commands
 

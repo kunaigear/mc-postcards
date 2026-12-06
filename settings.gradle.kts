@@ -11,3 +11,5 @@ plugins {
 }
 
 rootProject.name = "postcards"
+
+include("paper")

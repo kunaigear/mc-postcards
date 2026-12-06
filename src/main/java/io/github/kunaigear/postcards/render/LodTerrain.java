@@ -1,10 +1,10 @@
 package io.github.kunaigear.postcards.render;
 
 import io.github.kunaigear.postcards.Postcards;
-import io.github.kunaigear.postcards.mixin.ChunkMapInvoker;
 import io.github.kunaigear.postcards.obscura.renderer.ChunkMeshCache;
 import com.mojang.serialization.Codec;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
@@ -22,6 +22,7 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.chunk.storage.SerializableChunkData;
@@ -43,7 +44,7 @@ import java.util.concurrent.CompletableFuture;
  * the surface. Blocks are drawn with their baked models ({@link LodBlocks}), so leaves and plants are partly
  * see-through, and rays go on through water to the ground beneath.
  */
-final class LodTerrain {
+public final class LodTerrain {
     static final short UNKNOWN = Short.MIN_VALUE;
     private static final int MAX_LEVEL = 6;
     private static final int[] AXIS_X = {1, 0, 0}, AXIS_Y = {0, 1, 0}, AXIS_Z = {0, 0, 1};
@@ -188,6 +189,17 @@ final class LodTerrain {
         return lod.chunks > 0 ? lod : null;
     }
 
+    /** Reads a whole saved chunk, upgraded to the current format. The game keeps this private, so each loader provides it. */
+    public interface FullChunkReader {
+        CompletableFuture<Optional<CompoundTag>> read(ChunkMap chunkMap, ChunkPos pos);
+    }
+
+    private static FullChunkReader fullChunkReader;
+
+    public static void setFullChunkReader(FullChunkReader reader) {
+        fullChunkReader = reader;
+    }
+
     /**
      * The parts of a saved chunk {@link Column#parse} reads, without building the rest: the block ticks alone are a
      * sixth of a chunk, as thousands of small tags.
@@ -198,7 +210,7 @@ final class LodTerrain {
         return chunkMap.chunkScanner().scanChunk(pos, fields).thenCompose(done -> {
             if (!(fields.getResult() instanceof CompoundTag tag)) return CompletableFuture.completedFuture(Optional.empty());
             // Saved by an older version: read it whole, so the game upgrades it first.
-            if (tag.getIntOr("DataVersion", -1) < CURRENT_DATA_VERSION) return ((ChunkMapInvoker) chunkMap).postcards$readChunk(pos);
+            if (tag.getIntOr("DataVersion", -1) < CURRENT_DATA_VERSION) return fullChunkReader.read(chunkMap, pos);
             return CompletableFuture.completedFuture(Optional.of(tag));
         });
     }
@@ -271,7 +283,9 @@ final class LodTerrain {
                 if (i < 0 || i >= keep.length) continue;
                 var blocks = s.getCompound("block_states").map(t -> decode(containers.blockStatesContainerCodec(), t))
                         .orElseGet(containers::createForBlockStates);
+                // Paper's chunk sections take only writable biome containers.
                 var biomes = s.getCompound("biomes").map(t -> decode(containers.biomeContainerCodec(), t))
+                        .map(c -> c instanceof PalettedContainer<Holder<Biome>> writable ? writable : c.copy())
                         .orElseGet(containers::createForBiomes);
                 keep[i] = new LevelChunkSection(blocks, biomes);
                 sky[i] = s.getByteArray(SerializableChunkData.SKY_LIGHT_TAG).map(DataLayer::new).orElse(null);

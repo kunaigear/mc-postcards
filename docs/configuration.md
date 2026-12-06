@@ -3,7 +3,7 @@
 [← Back to the README](../README.md)
 
 All settings are in `config/postcards/config.json`, which is created on the first start. After editing it, run
-`/postcard reload` (or restart the server).
+`/postcard reload` (or restart the server). On Paper, this folder is `plugins/Postcards/`.
 
 ## Discord webhook
 

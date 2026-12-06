@@ -33,9 +33,26 @@ which places cameras at the freecam view. See the [client helper](usage.md#clien
   [LOD Server Support](https://modrinth.com/mod/lod-server-support) on both the server and the clients. That mod
   hasn't been tested with Postcards.
 
+## Paper
+
+The Paper plugin (`postcards-paper-<version>.jar`) renders the same pictures as the Fabric mod, with these
+differences:
+
+- **Mobs stand still in pictures.** On Fabric, Postcards makes the server work out walk animations, which
+  normally only clients do. A Paper plugin can't change that, so legs, the warden's heart and its tendrils keep
+  their resting pose.
+- **Textures come from Mojang.** On the first start the plugin downloads the 26.3 client jar (about 40 MB) and
+  keeps its assets in `plugins/Postcards/client_asset_cache/`. Resource packs and custom models from other
+  plugins don't show up. Display entities holding vanilla items do.
+- **Permissions** are Bukkit permissions with dots instead of the colon, for example `postcards.admin`. See the
+  [permission nodes](usage.md#permission-tiers).
+- **Files** are in `plugins/Postcards/` instead of `config/postcards/`.
+
+Tested on Paper 26.3 build 273 without other plugins. Folia isn't supported.
+
 ## Other mods
 
 - **Modded blocks** appear in pictures only if their models are in Polymer's resource pack.
 - **Camera Obscura** isn't needed: Postcards has its own copy of its renderer. Both can be installed together.
-- **Permission mods** such as LuckPerms work through Fabric API's permission API. See the
-  [permission nodes](usage.md#permission-tiers).
+- **Permission mods** such as LuckPerms work through Fabric API's permission API, or Bukkit permissions on
+  Paper. See the [permission nodes](usage.md#permission-tiers).

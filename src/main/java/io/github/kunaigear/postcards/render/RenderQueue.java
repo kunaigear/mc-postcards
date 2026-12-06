@@ -3,6 +3,7 @@ package io.github.kunaigear.postcards.render;
 import io.github.kunaigear.postcards.Postcards;
 import io.github.kunaigear.postcards.camera.CameraSpec;
 import io.github.kunaigear.postcards.config.PostcardsConfig;
+import io.github.kunaigear.postcards.obscura.platform.Platform;
 import io.github.kunaigear.postcards.webhook.WebhookSender;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -230,6 +231,7 @@ public final class RenderQueue {
                         // encoded file in memory, never the raw image.
                         CompletableFuture
                                 .supplyAsync(() -> {
+                                    Platform.awaitAssets();
                                     PlayerSkins.prepare(skins);
                                     return encode(c, cfg, CameraRenderer.render(level, c.x, c.y, c.z, c.yaw, c.pitch, settings, missing, hidden));
                                 }, renderExecutor)
