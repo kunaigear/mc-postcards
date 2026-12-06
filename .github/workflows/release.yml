@@ -30,13 +30,13 @@ jobs:
             exit 1
           fi
 
-      - name: Build Fabric mod
+      - name: Build Fabric mod and Paper plugin
         run: chmod +x ./gradlew && ./gradlew build --no-daemon
 
       - name: Collect release files
         run: |
           mkdir -p release
-          find build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-devtest-*' -exec cp {} release/ \;
+          find build/libs paper/build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-devtest-*' -exec cp {} release/ \;
           (cd release && sha256sum *.jar > SHA256_CHECKSUM.txt)
           cat release/SHA256_CHECKSUM.txt
 

@@ -23,6 +23,8 @@ public final class LodCache {
     private static final Map<Key, LodTerrain.Column> COLUMNS = new LinkedHashMap<>(256, 0.75f, true);
     /** Chunks being read. A save in the meantime takes them off, so what the read returns is older and not kept. */
     private static final Set<Key> READING = new HashSet<>();
+    /** Chunks the server may save without telling (Paper): neither taken from nor put in the cache until released. */
+    private static final Set<Key> RETAINED = new HashSet<>();
     private static long bytes, maxBytes;
 
     private LodCache() {}
@@ -46,7 +48,8 @@ public final class LodCache {
 
     /** The chunk as last read, {@link LodTerrain.Column#NONE} if there was nothing, or null if it isn't kept. */
     static synchronized @Nullable LodTerrain.Column get(ServerLevel level, ChunkPos pos) {
-        return COLUMNS.get(new Key(level.dimension(), pos.pack()));
+        Key key = new Key(level.dimension(), pos.pack());
+        return RETAINED.contains(key) ? null : COLUMNS.get(key);
     }
 
     /** Call before asking the server to read a chunk. */
@@ -57,7 +60,7 @@ public final class LodCache {
     /** Call when a read from {@link #reading} is done; {@code column} is null if it failed. */
     static synchronized void read(ServerLevel level, ChunkPos pos, LodTerrain.@Nullable Column column) {
         Key key = new Key(level.dimension(), pos.pack());
-        if (!READING.remove(key) || column == null || column.bytes() > maxBytes) return;
+        if (!READING.remove(key) || RETAINED.contains(key) || column == null || column.bytes() > maxBytes) return;
         LodTerrain.Column old = COLUMNS.put(key, column);
         if (old != null) bytes -= old.bytes();
         bytes += column.bytes();
@@ -70,6 +73,17 @@ public final class LodCache {
         READING.remove(key);
         LodTerrain.Column old = COLUMNS.remove(key);
         if (old != null) bytes -= old.bytes();
+    }
+
+    /** The chunk is loaded, and the server won't report its saves (server thread). */
+    public static synchronized void retain(ResourceKey<Level> dimension, ChunkPos pos) {
+        RETAINED.add(new Key(dimension, pos.pack()));
+    }
+
+    /** The chunk is unloaded and its last save handed to the chunk IO (server thread). */
+    public static synchronized void release(ResourceKey<Level> dimension, ChunkPos pos) {
+        RETAINED.remove(new Key(dimension, pos.pack()));
+        saved(dimension, pos);
     }
 
     private static void trim() {

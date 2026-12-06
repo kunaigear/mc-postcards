@@ -10,11 +10,16 @@ You need JDK 25. Loom requires Gradle itself to run on Java 25.
 ./gradlew build
 ```
 
-This builds two jars in `build/libs/`:
+This builds three jars:
 
-- `postcards-<version>+<minecraft>.jar`: the server mod (`src/main`).
-- `postcards-client-<version>+<minecraft>.jar`: the optional client helper for Freecam and the player's FOV (`src/client`). It only
+- `build/libs/postcards-<version>+<minecraft>.jar`: the Fabric server mod (`src/main` and `src/fabric`).
+- `paper/build/libs/postcards-paper-<version>+<minecraft>.jar`: the Paper plugin (`src/main` and `paper/src`).
+- `build/libs/postcards-client-<version>+<minecraft>.jar`: the optional client helper for Freecam and the player's FOV (`src/client`). It only
   depends on Fabric API and shares no code with the server mod.
+
+`src/main` is built twice, against vanilla with Loom and against Paper's server with paperweight, so it may use
+only what both have. Code that needs Fabric, Polymer or mixins goes in `src/fabric`; the loaders plug into it
+through `Platform`, `CameraCommands.Permissions` and `LodTerrain.setFullChunkReader`.
 
 ## Test servers
 
@@ -25,6 +30,7 @@ This builds two jars in `build/libs/`:
 | `./gradlew runDevtestServer -PsmallServer` | The same again, emulating a 2-core host with a 3 GB heap and a GC log (`run/gc.log`). |
 | `./gradlew runBenchmark` | The [render benchmark](#render-benchmark): its own server and world, renders a fixed scene, reports and stops. |
 | `./gradlew devtestJar` | The test mod as a jar, to try it on a production server next to other mods. |
+| `./gradlew :paper:runServer` | A Paper server in `run/paper/` with the plugin. The test mod and the benchmark are Fabric only. |
 
 The test mod is never part of the release jar. It adds:
 

@@ -48,7 +48,8 @@ Run `/postcard reload` after changing them.
 
 Cameras near each other see mostly the same distant chunks, and so does a camera from one day to the next. Daily
 Cams keeps the chunks it has read in memory, up to `lodCacheMegabytes`, and only reads a chunk from disk again once
-it has changed: whenever the server saves a chunk, it's dropped from the cache. When the cache is full, the chunks
+it has changed: whenever the server saves a chunk, it's dropped from the cache. Paper has no event for saves, so there
+loaded chunks are always read from disk. When the cache is full, the chunks
 used longest ago make room.
 
 A saved chunk takes about 10 KB, so one camera's distant terrain at the default 64 chunks takes up to about 45 MB.

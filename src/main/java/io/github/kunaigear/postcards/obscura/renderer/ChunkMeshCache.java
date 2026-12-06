@@ -119,6 +119,16 @@ public class ChunkMeshCache {
             return getBlockState(pos).getFluidState();
         }
 
+        /** Paper adds this to {@link net.minecraft.world.level.BlockGetter}. Unloaded chunks read as air here anyway. */
+        public @Nullable BlockState getBlockStateIfLoaded(@NonNull BlockPos pos) {
+            return getBlockState(pos);
+        }
+
+        /** Paper adds this to {@link net.minecraft.world.level.BlockGetter}. */
+        public @Nullable FluidState getFluidIfLoaded(@NonNull BlockPos pos) {
+            return getFluidState(pos);
+        }
+
         @Override
         public int getBrightness(@NonNull LightLayer layer, @NonNull BlockPos pos) {
             return SectionCache.light(lightEngine, layer, pos);
@@ -156,10 +166,10 @@ public class ChunkMeshCache {
         }
     }
 
-    public static void onChunkUnloaded(Level level, ChunkAccess chunk) {
+    public static void onChunkUnloaded(Level level, ChunkPos pos) {
         var ref = VANILLA_CHUNKS.get(level);
         if (ref == null) return;
-        long packed = chunk.getPos().pack();
+        long packed = pos.pack();
         synchronized (ref) {
             var old = ref.get();
             if (!old.containsKey(packed)) return;

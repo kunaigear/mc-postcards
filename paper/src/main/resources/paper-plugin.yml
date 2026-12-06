@@ -1,0 +1,7 @@
+name: Postcards
+version: '${version}'
+main: io.github.kunaigear.postcards.paper.PostcardsPlugin
+description: Players place virtual cameras with /postcard set. Every day the server renders what each camera sees and posts the picture to a webhook.
+author: kunaigear
+website: https://github.com/kunaigear/mc-postcards
+api-version: '${minecraft_version}'

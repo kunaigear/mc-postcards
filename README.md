@@ -22,16 +22,19 @@
 
 ## Quick start
 
-1. Download `postcards-<version>.jar` from the [releases](https://github.com/kunaigear/mc-postcards/releases)
-   and put it in your server's `mods/` folder together with:
+1. Download the jar for your server from the [releases](https://github.com/kunaigear/mc-postcards/releases).
+   You need Minecraft 26.3 and Java 25.
+   - **Fabric:** put `postcards-<version>.jar` in the `mods/` folder together with:
 
-   | Mod | Version |
-   |---|---|
-   | [Fabric API](https://modrinth.com/mod/fabric-api) | 0.166.2+26.3 or newer |
-   | [Polymer](https://modrinth.com/mod/polymer) | 0.18.x+26.3 |
+     | Mod | Version |
+     |---|---|
+     | [Fabric API](https://modrinth.com/mod/fabric-api) | 0.166.2+26.3 or newer |
+     | [Polymer](https://modrinth.com/mod/polymer) | 0.18.x+26.3 |
 
-   You need Minecraft 26.3, Fabric Loader 0.19.5 or newer, and Java 25.
-2. Start the server once. It creates `config/postcards/config.json`.
+     You also need Fabric Loader 0.19.5 or newer.
+   - **Paper:** put `postcards-paper-<version>.jar` in the `plugins/` folder. It needs no other plugins. See
+     [what's different on Paper](docs/compatibility.md#paper).
+2. Start the server once. It creates `config/postcards/config.json` (Paper: `plugins/Postcards/config.json`).
 3. [Create a Discord webhook](docs/configuration.md#discord-webhook), put its URL in `webhookUrl`, and run
    `/postcard reload`.
 4. In game, look at something nice and run `/postcard set`. Click **[Preview now]** to get the first picture
@@ -46,7 +49,7 @@
 | [Shaders](docs/shader.md) | The simple and realistic shaders, with pictures, settings and cost. |
 | [Distant terrain](docs/distant-terrain.md) | Voxy-style terrain out to 64 chunks, from the saved world. |
 | [Performance](docs/performance.md) | How rendering stays out of the server's way, with measurements. |
-| [Compatibility](docs/compatibility.md) | Tested mods (Lithium, C2ME, ScalableLux, Jade, JEI, Voxy…) and what players need. |
+| [Compatibility](docs/compatibility.md) | Tested mods (Lithium, C2ME, ScalableLux, Jade, JEI, Voxy…), what players need, and what's different on Paper. |
 | [Development](docs/development.md) | Building, test servers and making a release. |
 
 ## Good to know
@@ -54,7 +57,7 @@
 - **Pictures show what the renderer can read:** vanilla models and textures, lighting, fog, sky and clouds.
   Modded blocks appear only if their models are in Polymer's resource pack.
 - **Webhook URLs are secrets.** Commands only show a shortened form. Anyone who can read
-  `config/postcards/` can see the full URLs.
+  `config/postcards/` (Paper: `plugins/Postcards/`) can see the full URLs.
 
 ## License
 
