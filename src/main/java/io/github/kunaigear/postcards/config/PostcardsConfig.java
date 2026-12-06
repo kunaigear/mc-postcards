@@ -54,6 +54,11 @@ public final class PostcardsConfig {
      * server tick takes longer than 25 ms or starts late. Lower = slower renders, less competition.
      */
     public double renderCpuShare = 0.25;
+    /**
+     * While no players are online, renders ignore renderCpuShare and don't pause for slow ticks. Chunk loading
+     * still paces itself. Turn off when other servers share the host's CPU: this server can't see their players.
+     */
+    public boolean fullSpeedWhenEmpty = true;
 
     /**
      * How far distant terrain is drawn, in chunks (like Voxy or Distant Horizons). Beyond renderDistance, terrain
