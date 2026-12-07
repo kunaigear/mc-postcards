@@ -108,8 +108,12 @@ public final class CommandCulling {
         return !anyNear && behindDrawn(minX - 1, minY - 1, maxX + 1, maxY + 1, minZ - DEPTH_MARGIN * (1 + Math.abs(minZ)));
     }
 
-    /** Whether every sample in the screen rectangle already holds something nearer than {@code z}. */
-    private static boolean behindDrawn(double minX, double minY, double maxX, double maxY, double z) {
+    /**
+     * Whether every sample in the screen rectangle already holds something nearer than {@code z}. As the rasterizer
+     * compares, in floats: a surface in the same plane as what's drawn there ties, and still passes.
+     */
+    private static boolean behindDrawn(double minX, double minY, double maxX, double maxY, double zExact) {
+        float z = (float) zExact;
         int x0 = Math.max(0, (int) Math.floor(minX)) >> TILE_SHIFT, y0 = Math.max(0, (int) Math.floor(minY)) >> TILE_SHIFT;
         int x1 = Math.min(width - 1, (int) Math.ceil(maxX)) >> TILE_SHIFT, y1 = Math.min(height - 1, (int) Math.ceil(maxY)) >> TILE_SHIFT;
         for (int ty = y0; ty <= y1; ty++) {

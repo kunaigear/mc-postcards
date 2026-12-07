@@ -54,6 +54,8 @@ public final class Throttle {
         } finally {
             if (outer != null) {
                 outer.sleptNanos += part.sleptNanos;
+                // The work was throttled as part, so it doesn't count towards outer's slice.
+                outer.sliceStart = System.nanoTime();
                 CURRENT.set(outer);
             } else {
                 CURRENT.remove();

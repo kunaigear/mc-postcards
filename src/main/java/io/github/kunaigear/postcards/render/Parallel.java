@@ -50,21 +50,35 @@ final class Parallel {
             }
         });
         List<Future<?>> helpers = new ArrayList<>(n - 1);
+        Throwable failure = null;
         try {
             for (int i = 1; i < n; i++) helpers.add(HELPERS.submit(work));
             work.run();
-            for (Future<?> f : helpers) f.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Render cancelled", e);
-        } catch (ExecutionException e) {
-            if (e.getCause() instanceof RuntimeException r) throw r;
-            if (e.getCause() instanceof Error r) throw r;
-            throw new IllegalStateException(e.getCause());
-        } finally {
-            // After a failure, the other threads stop at their next row.
+        } catch (Throwable e) {
+            failure = e;
             next.set(rows);
-            for (Future<?> f : helpers) f.cancel(true);
         }
+        // Every thread is done before the pass returns, also after a failure: the render clears what they read.
+        boolean interrupted = false;
+        for (Future<?> f : helpers) {
+            while (true) {
+                try {
+                    f.get();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    next.set(rows);
+                } catch (ExecutionException e) {
+                    if (failure == null) failure = e.getCause();
+                    next.set(rows);
+                    break;
+                }
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        if (failure instanceof RuntimeException r) throw r;
+        if (failure instanceof Error r) throw r;
+        if (failure != null) throw new IllegalStateException(failure);
+        if (interrupted) throw new IllegalStateException("Render cancelled");
     }
 }
