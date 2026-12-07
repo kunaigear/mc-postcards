@@ -142,10 +142,10 @@ two rounds each: one at the default 1920×1080, two at 4K with `-PbenchWidth=384
 - All twelve renders took 536–543 s at 4K against 289 s at 1080p, and 120 s of render-thread CPU against 57 s.
   Drawing went from 67 s to 167–169 s and shading from 66 s to 206–208 s.
 - **Memory:** a render holds the most while it draws the frame. In later runs on 4 cores, with a full collection every
-  2 s to see what was still in use, the benchmark server held at most 580 MB with the realistic shader at 1080p and
-  1 GB at 4K, against 160 MB idle. Without a shader it was 430 MB and 720 MB. At 4K the six renders ran in a 2 GB heap
-  without a full collection. In 1.5 GB the realistic village needed two, and the worst second fell to 15 TPS. Give a
-  server that renders 4K at least 2 GB of heap.
+  2 s to see what was still in use, the benchmark server held at most 550 MB with the realistic shader at 1080p and
+  870 MB at 4K, against 160 MB idle. Without a shader it was 420 MB and 640 MB. At 4K the six renders ran in a 1.5 GB
+  heap without a full collection, and the longest pause during a render was 62 ms. In 1.25 GB they needed two, of up
+  to 0.21 s. Give a server that renders 4K at least 1.5 GB of heap.
 - **Picture size:** a 4K JPEG was 2–3.8 MB, against 0.5–1.1 MB at 1080p, well within Discord's 10 MB limit.
 
 8K is for big servers. Measured on an earlier build, which drew and shaded about a tenth slower at 4K than this one:
