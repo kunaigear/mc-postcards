@@ -90,8 +90,8 @@ The realistic shader is tuned with `realisticSettings`:
 In the [2-core benchmark](performance.md#shaders), with the default CPU limit, a 1080p picture of the village took
 30–33.5 s with the realistic shader, against 19 s with the simple one, and one of the peaks 21.5–23 s against 15.5 s.
 The shading itself took 10–13.5 s. TPS stayed at 19–20 in the worst second. At 4K the village took 61–67.5 s and the
-peaks 50.5–56.5 s ([Resolution](performance.md#resolution)). It needs about 170 MB of extra memory at 1080p, and
-about 4× that at 4K.
+peaks 50.5–56.5 s ([Resolution](performance.md#resolution)). At its peak it holds about 40 MB more than the simple
+shader at 1080p, and about 150 MB more at 4K.
 
 Reflections take the clouds from a table of directions filled as they're needed, since waves blur them anyway.
 Pictures bigger than 1080p march the clouds over the picture, and work out ambient occlusion, in as many cells as
