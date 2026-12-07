@@ -59,7 +59,7 @@ If you leave out `[name]`, the command uses your personal camera. From the serve
 The server only knows where your body is and nothing about your game settings. The optional client helper fills
 in the rest when you place a camera.
 
-Install `postcards-client-<version>.jar` from the
+Install `postcards-fabric-client-helper-<version>.jar` from the
 [releases](https://github.com/kunaigear/mc-postcards/releases) on your client (it needs Fabric API). It
 checks which options the server's Postcards version supports, so it also works on older servers (the FOV needs
 a 1.2.1 or newer server). Then `/postcard set` and `/postcard set <name>` work as before, with two differences:

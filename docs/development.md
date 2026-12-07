@@ -12,9 +12,9 @@ You need JDK 25. Loom requires Gradle itself to run on Java 25.
 
 This builds three jars:
 
-- `build/libs/postcards-<version>+<minecraft>.jar`: the Fabric server mod (`src/main` and `src/fabric`).
+- `build/libs/postcards-fabric-<version>+<minecraft>.jar`: the Fabric server mod (`src/main` and `src/fabric`).
 - `paper/build/libs/postcards-paper-<version>+<minecraft>.jar`: the Paper plugin (`src/main` and `paper/src`).
-- `build/libs/postcards-client-<version>+<minecraft>.jar`: the optional client helper for Freecam and the player's FOV (`src/client`). It only
+- `build/libs/postcards-fabric-client-helper-<version>+<minecraft>.jar`: the optional client helper for Freecam and the player's FOV (`src/client`). It only
   depends on Fabric API and shares no code with the server mod.
 
 `src/main` is built twice, against vanilla with Loom and against Paper's server with paperweight, so it may use
@@ -226,5 +226,5 @@ Releases are built by the GitHub Actions workflow in `.github/workflows/release.
 1. Set `mod_version` in `gradle.properties` and describe the release in `CHANGELOG.md`.
 2. Commit, then push a tag that matches: `git tag v1.2.3 && git push origin v1.2.3`.
 
-The workflow checks that the tag matches `mod_version`, builds the mod, and publishes a release with both jars and
+The workflow checks that the tag matches `mod_version`, builds the mod, and publishes a release with the three jars and
 `SHA256_CHECKSUM.txt`, using `CHANGELOG.md` as the release text.
