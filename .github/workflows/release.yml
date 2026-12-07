@@ -10,7 +10,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Read Java version from Gradle
         run: echo "JAVA_VERSION=$(grep '^java_version' gradle.properties | cut -d'=' -f2)" >> "$GITHUB_ENV"
