@@ -54,13 +54,17 @@ public final class Throttle {
         } finally {
             if (outer != null) {
                 outer.sleptNanos += part.sleptNanos;
-                // The work was throttled as part, so it doesn't count towards outer's slice.
-                outer.sliceStart = System.nanoTime();
                 CURRENT.set(outer);
             } else {
                 CURRENT.remove();
             }
         }
+    }
+
+    /** After a parallel pass, which was throttled on its own: its time doesn't count towards this thread's slice. */
+    static void restartSlice() {
+        Throttle t = CURRENT.get();
+        if (t != null) t.sliceStart = System.nanoTime();
     }
 
     /** The current render's share, for {@link #runAs} on other threads. */

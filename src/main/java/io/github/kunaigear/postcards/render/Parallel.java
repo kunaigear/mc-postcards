@@ -75,10 +75,11 @@ final class Parallel {
                 }
             }
         }
+        Throttle.restartSlice();
         if (interrupted) Thread.currentThread().interrupt();
         if (failure instanceof RuntimeException r) throw r;
         if (failure instanceof Error r) throw r;
         if (failure != null) throw new IllegalStateException(failure);
-        if (interrupted) throw new IllegalStateException("Render cancelled");
+        if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Render cancelled");
     }
 }
