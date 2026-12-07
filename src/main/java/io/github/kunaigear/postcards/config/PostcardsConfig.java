@@ -56,6 +56,12 @@ public final class PostcardsConfig {
      */
     public double renderCpuShare = 0.25;
     /**
+     * Unless fullSpeedWhenEmpty applies, renders take more than renderCpuShare as long as the server keeps up: the
+     * share grows by a quarter core each second that ticks stay fast, up to every core but one, and halves whenever a
+     * tick is slow or late. Turn off when other servers share the host's CPU: this server can't see their ticks.
+     */
+    public boolean adaptiveCpuShare = true;
+    /**
      * While no players are online, renders ignore renderCpuShare and don't pause for slow ticks. Chunk loading
      * still paces itself. Turn off when other servers share the host's CPU: this server can't see their players.
      */
