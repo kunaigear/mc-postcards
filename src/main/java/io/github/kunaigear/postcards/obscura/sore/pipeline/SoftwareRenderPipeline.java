@@ -94,6 +94,9 @@ public class SoftwareRenderPipeline implements RenderPipeline {
         for (DrawCommand cmd : transparentCommands) {
             executeCommand(cmd);
         }
+        // The shaders still run after the frame: let the meshes go.
+        opaqueCommands.clear();
+        transparentCommands.clear();
     }
 
     private void executeCommand(DrawCommand cmd) {

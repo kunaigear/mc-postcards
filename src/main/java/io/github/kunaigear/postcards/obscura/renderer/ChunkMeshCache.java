@@ -227,26 +227,28 @@ public class ChunkMeshCache {
         return true;
     }
 
+    /** One-element light arrays by level, shared by the models that are lit the same at every vertex. */
+    private static final float[][] FLAT_LIGHT = new float[16][];
+    static {
+        for (int i = 0; i < FLAT_LIGHT.length; i++) FLAT_LIGHT[i] = new float[]{Model.LEVEL[i]};
+    }
+
     /**
-     * A model lives until the end of the render, so its arrays are what garbage collection has to copy while a
-     * camera is meshed. Values that are the same for every vertex are stored once: the shader reads a one-element
-     * light array for every vertex, and no AO array as 1.
+     * A model lives until the end of the render, and a render can show half a million blocks: their light takes a
+     * short per vertex ({@link Model#blockLights}), and a model lit the same at every vertex takes none of its own.
      */
     public static Model buildModelWithLighting(BlockAndLightGetter level, int wx, int wy, int wz, Mesh mesh, BlockState state) {
         int vertexCount = mesh.positions.length / 3;
         boolean solidRender = state.isSolidRender();
-        float[] skyLight, blockLight;
-        if (solidRender) {
-            skyLight = new float[vertexCount];
-            blockLight = new float[vertexCount];
-        } else {
+        int flatLight = 0;
+        if (!solidRender) {
             // A block that isn't solid takes its light from its own position, the same for every vertex.
             BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos().set(wx, wy, wz);
-            skyLight = new float[]{level.getBrightness(LightLayer.SKY, pos) / 15.0f};
-            blockLight = new float[]{level.getBrightness(LightLayer.BLOCK, pos) / 15.0f};
+            int sky = level.getBrightness(LightLayer.SKY, pos), block = level.getBrightness(LightLayer.BLOCK, pos);
+            if (!mesh.ao) return new Model(mesh, FLAT_LIGHT[sky], FLAT_LIGHT[block]);
+            flatLight = sky | block << 4;
         }
-        float[] ao = mesh.ao ? new float[vertexCount] : null;
-        if (ao == null && !solidRender) return new Model(mesh, skyLight, blockLight, null);
+        short[] lights = new short[vertexCount];
 
         float[] positions = mesh.positions, normals = mesh.normals;
         for (int i = 0; i < vertexCount; i++) {
@@ -260,11 +262,7 @@ public class ChunkMeshCache {
                 }
             }
             if (same >= 0) {
-                if (ao != null) ao[i] = ao[same];
-                if (solidRender) {
-                    skyLight[i] = skyLight[same];
-                    blockLight[i] = blockLight[same];
-                }
+                lights[i] = lights[same];
                 continue;
             }
 
@@ -276,21 +274,23 @@ public class ChunkMeshCache {
             double nz = normals[i * 3 + 2];
 
             Direction faceDir = Direction.getApproximateNearest(nx, ny, nz);
-            if (ao != null) {
+            int light = flatLight;
+            if (mesh.ao) {
                 Direction[] sides = SectionCache.cornerSides(faceDir, x, y, z);
-                ao[i] = computeVertexAO(level, wx, wy, wz, faceDir, sides[0], sides[1]);
+                light |= cornerSolids(level, wx, wy, wz, faceDir, sides[0], sides[1]) << 8;
             }
 
             if (solidRender) {
                 double worldX = wx + x;
                 double worldY = wy + y;
                 double worldZ = wz + z;
-                skyLight[i] = getSmoothLight(level, worldX, worldY, worldZ, LightLayer.SKY, faceDir) / 15.0f;
-                blockLight[i] = getSmoothLight(level, worldX, worldY, worldZ, LightLayer.BLOCK, faceDir) / 15.0f;
+                light |= getSmoothLight(level, worldX, worldY, worldZ, LightLayer.SKY, faceDir)
+                        | getSmoothLight(level, worldX, worldY, worldZ, LightLayer.BLOCK, faceDir) << 4;
             }
+            lights[i] = (short) light;
         }
 
-        return new Model(mesh, skyLight, blockLight, ao);
+        return new Model(mesh, lights);
     }
 
     private static int getSmoothLight(BlockAndLightGetter level, double wx, double wy, double wz, LightLayer layer, Direction face) {
@@ -309,7 +309,8 @@ public class ChunkMeshCache {
                 level.getBrightness(layer, SectionCache.position(fx - t1.getStepX() - t2.getStepX(), fy - t1.getStepY() - t2.getStepY(), fz - t1.getStepZ() - t2.getStepZ()))) / 4;
     }
 
-    private static float computeVertexAO(BlockGetter level, int wx, int wy, int wz, Direction faceDir, Direction side1, Direction side2) {
+    /** The step of Minecraft's corner shading, {@link Model#CORNER}. */
+    private static int cornerSolids(BlockGetter level, int wx, int wy, int wz, Direction faceDir, Direction side1, Direction side2) {
         int ox = wx + faceDir.getStepX();
         int oy = wy + faceDir.getStepY();
         int oz = wz + faceDir.getStepZ();
@@ -318,8 +319,7 @@ public class ChunkMeshCache {
         boolean s2 = isSolidForAO(level, ox + side2.getStepX(), oy + side2.getStepY(), oz + side2.getStepZ());
         boolean c = isSolidForAO(level, ox + side1.getStepX() + side2.getStepX(), oy + side1.getStepY() + side2.getStepY(), oz + side1.getStepZ() + side2.getStepZ());
 
-        int val = (s1 && s2) ? 3 : (s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0);
-        return 1.0f - val * 0.025f;
+        return (s1 && s2) ? 3 : (s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0);
     }
 
     private static boolean isSolidForAO(BlockGetter level, int x, int y, int z) {
@@ -474,7 +474,7 @@ public class ChunkMeshCache {
 
         List<DrawCommand> commands = new ArrayList<>();
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        // Where the block is, for the on-screen tests. Only a block that draws something gets its own copy.
+        // Where the block is, for the on-screen tests.
         Matrix4d at = new Matrix4d();
 
         int minX = chunkMesh.origin().getX();
@@ -501,13 +501,11 @@ public class ChunkMeshCache {
                     int waterColor = 0;
                     boolean waterColorKnown = false;
                     at.translation(wx, wy, wz);
-                    Matrix4d transform = null;
 
                     if (!state.isAir()) {
                         if (state.getBlock() != Blocks.BARRIER && state.getBlock() != Blocks.STRUCTURE_BLOCK) {
                             List<Model> models = getModelForState(fastBlockGetter, wx, wy, wz, state, at);
                             if (models != null && !models.isEmpty()) {
-                                transform = new Matrix4d(at);
                                 IntList tints = NO_TINTS;
                                 for (Model model : models) {
                                     if (model.mesh.tinted) {
@@ -519,7 +517,7 @@ public class ChunkMeshCache {
                                     }
                                 }
                                 for (Model model : models) {
-                                    commands.add(new DrawCommand(model.mesh.translucent ? RenderType.TRANSLUCENT : RenderType.SOLID, model, transform, tints));
+                                    commands.add(DrawCommand.atBlock(model.mesh.translucent ? RenderType.TRANSLUCENT : RenderType.SOLID, model, wx, wy, wz, tints));
                                 }
                             }
                         }
@@ -529,14 +527,13 @@ public class ChunkMeshCache {
 
                     if (!fluidState.isEmpty()) {
                         List<Model> fluidModels = getFluidModel(fastBlockGetter, wx, wy, wz, fluidState, at);
-                        if (!fluidModels.isEmpty() && transform == null) transform = new Matrix4d(at);
                         if (!fluidModels.isEmpty() && !waterColorKnown) {
                             waterColor = fluidState.is(FluidTags.WATER) ? blendWaterColor(fastBlockGetter, pos, radius) : 0xFF_FFFFFF;
                         }
                         IntList fluidTints = IntList.of(0xFF000000 | waterColor);
                         RenderType fluidType = RenderType.WATER;
                         for (Model model : fluidModels) {
-                            commands.add(new DrawCommand(fluidType, model, transform, fluidTints));
+                            commands.add(DrawCommand.atBlock(fluidType, model, wx, wy, wz, fluidTints));
                         }
                     }
                 }
