@@ -42,8 +42,8 @@ With `adaptiveCpuShare` on (the default), the share grows by a quarter of a core
 server kept up and the render used most of its share. It stops one core short of the host's cores, which leaves
 that core to the server thread, so on a 2-core host it stops at 1. Each time a tick is slow or late, the share
 halves, never below `renderCpuShare`, and the render pauses for a second as usual. The share carries over from one
-render to the next and starts again from `renderCpuShare` when nobody is online. With `fullSpeedWhenEmpty` off, it
-also grows on an empty server, which is how the benchmark measures it.
+render to the next and starts again from `renderCpuShare` after a stretch at [full speed](#nobody-online). With
+`fullSpeedWhenEmpty` off, it also grows on an empty server, which is how the benchmark measures it.
 
 Building geometry and drawing run on one thread, so the share only grows past one core while the shaders run on
 several threads and actually use it. A share that the render can't use doesn't grow into one that a later stage
@@ -69,11 +69,11 @@ Like `fullSpeedWhenEmpty`, this only sees this server's ticks. If other servers 
 
 ### Nobody online
 
-The CPU budget and backing off are there to protect players. While nobody is online, building geometry, drawing
-and shading don't sleep or pause for slow ticks, and the shaders split their work across every core. Loading chunks and reading distant terrain still back off
-as usual: they share the server's chunk loading and disk access, so pushing harder while it's behind doesn't make
-them finish sooner. The check runs every tick, so a player who joins mid-render gets the throttled render within a
-tick.
+The CPU budget and backing off are there to protect players. While nobody is online and `fullSpeedWhenEmpty` is on
+(the default), building geometry, drawing and shading don't sleep or pause for slow ticks, and the shaders split their
+work across every core. Loading chunks and reading distant terrain still back off as usual: they share the server's
+chunk loading and disk access, so pushing harder while it's behind doesn't make them finish sooner. The check runs
+every tick, so a player who joins mid-render gets the throttled render within a tick.
 
 The mod can only see its own players. If other servers or services share the host's CPU, set `fullSpeedWhenEmpty`
 to `false`.
