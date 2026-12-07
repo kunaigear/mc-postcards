@@ -8,7 +8,7 @@ version = "${p("mod_version")}+${p("minecraft_version")}"
 group = p("maven_group")
 
 base {
-    archivesName = "postcards"
+    archivesName = "postcards-fabric"
 }
 
 repositories {
@@ -87,7 +87,7 @@ tasks.named<ProcessResources>("processClientResources") {
 }
 
 val clientJar = tasks.register<Jar>("clientJar") {
-    archiveBaseName = "postcards-client"
+    archiveBaseName = "postcards-fabric-client-helper"
     from(client.output)
     from("LICENSE")
 }

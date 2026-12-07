@@ -24,7 +24,7 @@
 
 1. Download the jar for your server from the [releases](https://github.com/kunaigear/mc-postcards/releases).
    You need Minecraft 26.3 and Java 25.
-   - **Fabric:** put `postcards-<version>.jar` in the `mods/` folder together with:
+   - **Fabric:** put `postcards-fabric-<version>.jar` in the `mods/` folder together with:
 
      | Mod | Version |
      |---|---|
