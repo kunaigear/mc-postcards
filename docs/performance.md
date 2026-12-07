@@ -42,7 +42,8 @@ With `adaptiveCpuShare` on (the default), the share grows by a quarter of a core
 server kept up and the render used most of its share. It stops one core short of the host's cores, which leaves
 that core to the server thread, so on a 2-core host it stops at 1. Each time a tick is slow or late, the share
 halves, never below `renderCpuShare`, and the render pauses for a second as usual. The share carries over from one
-render to the next and starts again from `renderCpuShare` when nobody is online.
+render to the next and starts again from `renderCpuShare` when nobody is online. With `fullSpeedWhenEmpty` off, it
+also grows on an empty server, which is how the benchmark measures it.
 
 Building geometry and drawing run on one thread, so the share only grows past one core while the shaders run on
 several threads and actually use it. A share that the render can't use doesn't grow into one that a later stage
