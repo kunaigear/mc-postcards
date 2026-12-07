@@ -46,7 +46,7 @@ final class SimpleShader {
     static void apply(BufferedImage image, Frame f, Level level, PostcardsConfig.ShaderSettings st) {
         int w = image.getWidth(), h = image.getHeight();
         int[] px = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale();
 
         // Sun direction and daylight, computed the same way Camera Obscura lights its sky.

@@ -88,7 +88,7 @@ final class RealisticShader {
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale();
         int samples = scale * scale;
         Vector3d cam = f.camera();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         short[] bgMask = backgroundSamples(depth, w, h, fbW, scale);
         ViewRays rays = new ViewRays(f.inverseViewProjection(), cam);
         PixelRays pixelRays = new PixelRays(rays, gb, w, h, fbW, fbH);
@@ -135,7 +135,7 @@ final class RealisticShader {
         byte[] mat = new byte[n];
         Parallel.rows(h, () -> new IntConsumer() {
             // Not the local: that one is cleared below to free the buffer.
-            final double[] depthBuffer = f.framebuffer().getDepthBuffer();
+            final float[] depthBuffer = f.framebuffer().getDepthBuffer();
             final ChunkMeshCache.FastBlockGetter blocks = new ChunkMeshCache.FastBlockGetter(level);
             final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
             final LightBlockers.View view = blockers.view();
@@ -946,7 +946,7 @@ final class RealisticShader {
      * Which samples of each pixel's supersampled block show the background (nothing drawn): bit
      * {@code row * scale + column}, in the framebuffer's orientation, like {@link GBuffer#opaqueSample}.
      */
-    private static short[] backgroundSamples(double[] depth, int w, int h, int fbW, int scale) {
+    private static short[] backgroundSamples(float[] depth, int w, int h, int fbW, int scale) {
         short[] mask = new short[w * h];
         Parallel.rows(h, () -> y -> {
             int fbY = (h - 1 - y) * scale;

@@ -166,7 +166,7 @@ public class SoftwareRasterizer implements Rasterizer {
         GBuffer gbuffer = GBuffer.active();
         SeeThrough seeThrough = SeeThrough.active();
         boolean record = shader instanceof MatteShader && (gbuffer != null || RenderFlags.noFog());
-        double[] depthBuf = framebuffer.getDepthBuffer();
+        float[] depthBuf = framebuffer.getDepthBuffer();
         int[] colorBuf = framebuffer.getColorBuffer();
         // Recorded fragments are drawn without fog, which the realistic shader and distant terrain add themselves.
         double fogStart = uniforms.fogStart, fogEnd = uniforms.fogEnd;
@@ -208,7 +208,9 @@ public class SoftwareRasterizer implements Rasterizer {
                     if (w0 > err0 && w1 > err1 && w2 > err2 || w0 >= -err0 && w1 >= -err1 && w2 >= -err2
                             && inside(w0, err0, b, c, x, y, area) && inside(w1, err1, c, a, x, y, area)
                             && inside(w2, err2, a, b, x, y, area)) {
-                        double depthRow = rowDepth + k * depthStepX;
+                        // Compared as stored: a surface drawn over another in the same plane (a grass block's
+                        // side overlay) has the same depth, but not once only the stored one is rounded.
+                        float depthRow = (float) (rowDepth + k * depthStepX);
                         int idx = rowStartIdx + x;
 
                         if (depthRow <= depthBuf[idx]) {

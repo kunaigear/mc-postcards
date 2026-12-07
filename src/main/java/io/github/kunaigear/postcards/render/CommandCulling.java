@@ -27,7 +27,7 @@ public final class CommandCulling {
     private static final int TILE_SHIFT = 4, TILE = 1 << TILE_SHIFT;
     private static final Matrix4d MVP = new Matrix4d();
 
-    private static double[] depth = new double[0];
+    private static float[] depth = new float[0];
     private static int width, height, tilesX;
     private static double[] farthest = new double[0];
     private static boolean[] drawnSince = new boolean[0];
@@ -52,7 +52,7 @@ public final class CommandCulling {
 
     /** After drawing the frame, also when it failed. Lets go of the depth buffer, which the next render doesn't need. */
     public static void end() {
-        depth = new double[0];
+        depth = new float[0];
     }
 
     /** A fragment was drawn at framebuffer column x and row y, so the depth there may have changed. */

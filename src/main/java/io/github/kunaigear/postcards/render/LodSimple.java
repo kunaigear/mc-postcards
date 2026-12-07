@@ -25,7 +25,7 @@ final class LodSimple {
                       PostcardsConfig.ShaderSettings st, boolean shaderOn, double lodFar) {
         int w = image.getWidth(), h = image.getHeight();
         int[] px = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         int[] color = f.framebuffer().getColorBuffer();
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale(), samples = scale * scale;
         Vector3d cam = f.camera();
