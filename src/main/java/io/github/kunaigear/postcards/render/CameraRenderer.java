@@ -23,6 +23,7 @@ import org.joml.Vector3d;
 
 import java.awt.image.BufferedImage;
 import java.util.List;
+import java.util.Locale;
 
 /** Drives the software renderer for one picture. Runs on the render thread, never on the server thread. */
 final class CameraRenderer {
@@ -146,8 +147,9 @@ final class CameraRenderer {
                 }
                 shadeMs = (System.nanoTime() - shadeStart) / 1_000_000;
                 if (lodOn) Postcards.LOGGER.info("Distant terrain: {} ms to read", lodMs);
-                Postcards.LOGGER.info("Built {} chunk sections in {} ms, drew the frame in {} ms, shader {} ms ({} ms in total spent yielding to the server)",
-                        built, meshMs, drawMs, shadeMs, Throttle.sleptMs());
+                Postcards.LOGGER.info("Built {} chunk sections in {} ms, drew the frame in {} ms, shader {} ms ({} ms in total spent yielding to the server, {})",
+                        built, meshMs, drawMs, shadeMs, Throttle.sleptMs(), Throttle.peakShare() == 0 ? "at full speed"
+                                : String.format(Locale.ROOT, "up to %.2f cores", Throttle.peakShare()));
                 return image;
             }
         } finally {

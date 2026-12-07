@@ -5,6 +5,7 @@ import io.github.kunaigear.postcards.camera.CameraStore;
 import io.github.kunaigear.postcards.config.PostcardsConfig;
 import io.github.kunaigear.postcards.render.LodCache;
 import io.github.kunaigear.postcards.render.RenderQueue;
+import io.github.kunaigear.postcards.render.Throttle;
 import io.github.kunaigear.postcards.schedule.DailyScheduler;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
@@ -129,6 +130,7 @@ public final class Postcards {
         long end = System.nanoTime();
         lastTickNanos = end - tickStartNanos;
         if (lastTickNanos > SLOW_TICK_NANOS) busyUntilNanos = end + BUSY_COOLDOWN_NANOS;
+        Throttle.adapt(config.adaptiveCpuShare && !fullSpeed, config.renderCpuShare);
     }
 
     private void checkSchedule(MinecraftServer server) {

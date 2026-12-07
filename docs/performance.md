@@ -23,9 +23,9 @@ queue is done.
 
 ## Staying out of the way
 
-- **CPU budget:** a render uses at most `renderCpuShare` cores' worth of CPU (default 0.25, a quarter of one core).
-  It works in slices of a few milliseconds and sleeps in between, while building geometry, drawing and shading.
-  Above 1, the shaders split their work across that many threads, rounded up and at most the host's cores, and the
+- **CPU budget:** a render uses at most its share of the CPU, in cores. The share starts at `renderCpuShare`
+  (default 0.25, a quarter of one core) and [grows while the server keeps up](#players-online). It works in slices
+  of a few milliseconds and sleeps in between, while building geometry, drawing and shading. Above 1, the shaders split their work across that many threads, rounded up and at most the host's cores, and the
   share is divided between them. Building geometry and drawing stay on one thread.
 - **Backing off:** if a server tick takes longer than 25 ms, or starts more than 30 ms late (for example because of
   garbage collection or world generation), the render and the chunk loader pause for a second.
@@ -34,6 +34,37 @@ queue is done.
   as one takes longer, usually because it's being generated, it's 2 per tick and 4 at once, and so it is for the
   rest of a camera's chunks once the server has been busy three times while they load. While the server is busy,
   one chunk per second is still requested, so a permanently busy server finishes eventually.
+
+### Players online
+
+A fixed share has to be small enough for the worst moment of the day, so most of the time it leaves cores idle.
+With `adaptiveCpuShare` on (the default), the share grows by a quarter of a core after every second in which the
+server kept up and the render used most of its share. It stops one core short of the host's cores, which leaves
+that core to the server thread, so on a 2-core host it stops at 1. Each time a tick is slow or late, the share
+halves, never below `renderCpuShare`, and the render pauses for a second as usual. The share carries over from one
+render to the next and starts again from `renderCpuShare` when nobody is online.
+
+Building geometry and drawing run on one thread, so the share only grows past one core while the shaders run on
+several threads and actually use it. A share that the render can't use doesn't grow into one that a later stage
+would use without being tested.
+
+In the [render benchmark](development.md#render-benchmark), with the JVM pinned to its cores with `taskset`, the six
+renders took a quarter to two fifths less time than with 1.7.0, which had a fixed share, and the server kept 20 TPS
+in every second:
+
+| Cores | Share | Six renders | Hitches | Worst second | Longest tick | Largest share |
+|---|---|---|---|---|---|---|
+| 2 | fixed (1.7.0) | 179 s | 5 | 19 TPS | 147 ms | 0.25 |
+| 2 | adaptive | 131 s | 2 | 20 TPS | 80 ms | 1 |
+| 4 | fixed (1.7.0) | 144 s | 1 | 20 TPS | 43 ms | 0.25 |
+| 4 | adaptive | 85 s | 1 | 20 TPS | 52 ms | 1.72 |
+
+Garbage collection paused the server about as often and as long either way. The render threads used the same CPU
+time and allocated the same amount; they just spent less of the render asleep. On 4 cores the share stayed below 2:
+shading takes only one to three seconds per render, too short to grow much further.
+
+Like `fullSpeedWhenEmpty`, this only sees this server's ticks. If other servers share the host's CPU, set
+`adaptiveCpuShare` to `false` and pick a fixed `renderCpuShare`.
 
 ### Nobody online
 
@@ -47,6 +78,9 @@ The mod can only see its own players. If other servers or services share the hos
 to `false`.
 
 ## Measurements
+
+The tables below were measured with a fixed `renderCpuShare` of 0.25, before `adaptiveCpuShare`. See
+[Players online](#players-online) for what it changes.
 
 These come from an emulated small host: 2 CPU cores, 3 GB heap and 200 mobs in force-loaded chunks. Each test
 rendered one camera over already-generated terrain and one over new terrain. A hitch is a tick that started more
