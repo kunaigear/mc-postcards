@@ -1,4 +1,4 @@
-# Postcards 1.7.1
+# Postcards 1.8.0
 A server-side Minecraft mod for Fabric and plugin for Paper: players place virtual cameras with `/postcard set`, and every day the server renders what each camera sees and posts the picture to a Discord webhook.
 
 ## Changes
