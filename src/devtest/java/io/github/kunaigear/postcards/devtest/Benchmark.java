@@ -77,7 +77,8 @@ final class Benchmark {
     private final String label = System.getProperty("postcards.benchmark.label", "");
     private final boolean freeze = Boolean.getBoolean("postcards.benchmark.freeze");
     private volatile Stage current;
-    private volatile long renderThreadId = -1;
+    private volatile long[] renderThreadIds = new long[0];
+    private volatile long lastThreadScan;
 
     private Benchmark(MinecraftServer server) {
         this.server = server;
@@ -349,17 +350,23 @@ final class Benchmark {
     }
 
     /**
-     * CPU time and allocated bytes of the render thread so far, or zeros before its first render. Rendering work
+     * CPU time and allocated bytes of the render threads so far, or zeros before the first render. Rendering work
      * on other threads, such as the server reading chunks and distant terrain from disk, isn't counted.
      */
     private long[] renderThreadUsage() {
-        if (renderThreadId < 0) {
-            for (Thread t : Thread.getAllStackTraces().keySet()) {
-                if (t.getName().equals("Postcards-Render")) renderThreadId = t.threadId();
-            }
-            if (renderThreadId < 0) return new long[]{0, 0};
+        // Render helper threads start with a render's first parallel work and then stay.
+        long now = System.nanoTime();
+        if (now - lastThreadScan > 1_000_000_000L) {
+            lastThreadScan = now;
+            renderThreadIds = Thread.getAllStackTraces().keySet().stream()
+                    .filter(t -> t.getName().startsWith("Postcards-Render")).mapToLong(Thread::threadId).toArray();
         }
-        return new long[]{THREADS.getThreadCpuTime(renderThreadId), THREADS.getThreadAllocatedBytes(renderThreadId)};
+        long cpu = 0, alloc = 0;
+        for (long id : renderThreadIds) {
+            cpu += Math.max(0, THREADS.getThreadCpuTime(id));
+            alloc += Math.max(0, THREADS.getThreadAllocatedBytes(id));
+        }
+        return new long[]{cpu, alloc};
     }
 
     /** Collectors whose events are whole cycles rather than pauses (ZGC, Shenandoah) are left out. */
@@ -401,7 +408,7 @@ final class Benchmark {
                 + CAMERAS.stream().map(Camera::name).collect(Collectors.joining(", ")) + ", renderCpuShare "
                 + Postcards.get().config().renderCpuShare + (rounds > 1 ? ", " + rounds + " rounds" : "") + "\n"
                 + (freeze ? "Frozen: ticks frozen and game time " + FROZEN_GAME_TIME + ", for comparing pictures.\n" : "")
-                + "cpu and alloc are the render thread's; chunk loading runs on the server thread and isn't in them.\n"
+                + "cpu and alloc are the render threads'; chunk loading runs on the server thread and isn't in them.\n"
                 + "A hitch is a tick that started more than " + (int) HITCH_MS + " ms after the one before it.\n\n";
     }
 
@@ -444,7 +451,7 @@ final class Benchmark {
                 worstTps < 0 ? "-" : String.valueOf(worstTps), longestMs, pauses);
     }
 
-    /** One line per render, for scripts such as scripts/bench-compare.py. Times in s, CPU of the render thread. */
+    /** One line per render, for scripts such as scripts/bench-compare.py. Times in s, CPU of the render threads. */
     private static String csv(List<Stage> stages) {
         List<Stage> renders = stages.stream().filter(Stage::render).toList();
         Set<String> states = new LinkedHashSet<>();

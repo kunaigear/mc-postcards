@@ -12,20 +12,20 @@ import java.util.Arrays;
 public class Framebuffer {
     public final int width, height;
     private int[] colorBuffer;
-    private double[] depthBuffer;
+    private float[] depthBuffer;
 
     public Framebuffer(int width, int height) {
         this.width = width;
         this.height = height;
         this.colorBuffer = new int[width * height];
-        this.depthBuffer = new double[width * height];
+        this.depthBuffer = new float[width * height];
     }
 
     public int[] getColorBuffer() {
         return colorBuffer;
     }
 
-    public double[] getDepthBuffer() {
+    public float[] getDepthBuffer() {
         return depthBuffer;
     }
 
@@ -43,7 +43,7 @@ public class Framebuffer {
         Arrays.fill(colorBuffer, color);
     }
 
-    public void clearDepth(double value) {
+    public void clearDepth(float value) {
         Arrays.fill(depthBuffer, value);
     }
 
@@ -57,8 +57,8 @@ public class Framebuffer {
 
     public boolean depthTest(int x, int y, double depth) {
         int idx = y * width + x;
-        if (depth < depthBuffer[idx]) {
-            depthBuffer[idx] = depth;
+        if ((float) depth < depthBuffer[idx]) {
+            depthBuffer[idx] = (float) depth;
             return true;
         }
         return false;

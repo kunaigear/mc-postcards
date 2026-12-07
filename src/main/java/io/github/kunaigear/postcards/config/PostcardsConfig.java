@@ -50,8 +50,9 @@ public final class PostcardsConfig {
     /** Whether mobs, players and other entities appear in pictures. */
     public boolean renderEntities = true;
     /**
-     * How much of one CPU core a render may use (0.05-1.0). The render also pauses for a second whenever a
-     * server tick takes longer than 25 ms or starts late. Lower = slower renders, less competition.
+     * How many CPU cores' worth a render may use (0.05-64). Above 1, the shaders split their work across that many
+     * threads, rounded up and at most the host's cores. The render also pauses for a second whenever a server tick
+     * takes longer than 25 ms or starts late. Lower = slower renders, less competition.
      */
     public double renderCpuShare = 0.25;
     /**
@@ -214,7 +215,7 @@ public final class PostcardsConfig {
         renderDistance = Mth.clamp(renderDistance, 2, 32);
         ssaa = Mth.clamp(ssaa, 1, 4);
         lodDistance = lodDistance <= 0 ? 0 : Mth.clamp(lodDistance, renderDistance + 1, 128);
-        renderCpuShare = Mth.clamp(renderCpuShare, 0.05, 1.0);
+        renderCpuShare = Mth.clamp(renderCpuShare, 0.05, 64.0);
         lodCacheMegabytes = Mth.clamp(lodCacheMegabytes, 0, 65536);
         jpegQuality = Mth.clamp(jpegQuality, 0.1f, 1f);
         namedCameraLimit = Math.max(0, namedCameraLimit);

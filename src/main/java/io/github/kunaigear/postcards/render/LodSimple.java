@@ -25,7 +25,7 @@ final class LodSimple {
                       PostcardsConfig.ShaderSettings st, boolean shaderOn, double lodFar) {
         int w = image.getWidth(), h = image.getHeight();
         int[] px = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         int[] color = f.framebuffer().getColorBuffer();
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale(), samples = scale * scale;
         Vector3d cam = f.camera();
@@ -39,55 +39,56 @@ final class LodSimple {
         int fc = f.fogColor();
         double fogR = ((fc >> 16) & 255) / 255.0, fogG = ((fc >> 8) & 255) / 255.0, fogB = (fc & 255) / 255.0;
 
-        LodTerrain.Hit hit = new LodTerrain.Hit(), shadowHit = new LodTerrain.Hit();
-        Vector3d tmp = new Vector3d();
-        double[] tint = new double[3], alb = new double[3];
         double sampleAngle = f.sampleAngle();
 
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            int fbYBase = (h - 1 - y) * scale;
-            for (int x = 0; x < w; x++) {
-                // Change to the pixel's colour, summed over its samples.
-                double nr = 0, ng = 0, nb = 0;
-                int replaced = 0;
-                for (int sy2 = 0; sy2 < scale; sy2++) {
-                    int row = (fbYBase + sy2) * fbW + x * scale;
-                    for (int sx2 = 0; sx2 < scale; sx2++) {
-                        if (!Double.isInfinite(depth[row + sx2])) continue;
-                        tmp.set((x * scale + sx2 + 0.5) / fbW * 2 - 1, (fbYBase + sy2 + 0.5) / fbH * 2 - 1, 1.0);
-                        f.inverseViewProjection().transformProject(tmp);
-                        double dx = tmp.x - cam.x, dy = tmp.y - cam.y, dz = tmp.z - cam.z, dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                        dx /= dl; dy /= dl; dz /= dl;
-                        if (dy > 0 && cam.y > lod.maxTop + 1) continue;
-                        if (!lod.trace(cam.x, cam.y, cam.z, dx, dy, dz, start, lodFar, hit)) continue;
-                        double[] c = shade(lod, hit, shadowHit, cam, dx, dy, dz, sampleAngle, daylight, sunUp, sx, sy,
-                                st, shaderOn, tint, alb);
-                        double dist = hit.water ? hit.waterT : hit.t;
-                        // The simple shader's haze, and the end of the distant terrain fading into the sky (clouds
-                        // included) that Camera Obscura drew behind it.
-                        double haze = shaderOn ? st.haze * (1 - Math.exp(-dist / 120.0)) : 0;
-                        double border = RealisticShader.smoothstep(lodFar * 0.55, lodFar * 0.99, dist);
-                        // Replace the background, also behind glass and water drawn over it (only the part that
-                        // shows through).
-                        int idx = row + sx2;
-                        int old = seeThrough.behind(idx, color[idx]);
-                        double t = seeThrough.transmittance(idx) * (1 - border);
-                        nr += (c[0] + (fogR - c[0]) * haze - ((old >> 16) & 255) / 255.0) * t;
-                        ng += (c[1] + (fogG - c[1]) * haze - ((old >> 8) & 255) / 255.0) * t;
-                        nb += (c[2] + (fogB - c[2]) * haze - (old & 255) / 255.0) * t;
-                        replaced++;
+        Parallel.rows(h, () -> {
+            LodTerrain.Hit hit = new LodTerrain.Hit(), shadowHit = new LodTerrain.Hit();
+            Vector3d tmp = new Vector3d();
+            double[] tint = new double[3], alb = new double[3];
+            return y -> {
+                int fbYBase = (h - 1 - y) * scale;
+                for (int x = 0; x < w; x++) {
+                    // Change to the pixel's colour, summed over its samples.
+                    double nr = 0, ng = 0, nb = 0;
+                    int replaced = 0;
+                    for (int sy2 = 0; sy2 < scale; sy2++) {
+                        int row = (fbYBase + sy2) * fbW + x * scale;
+                        for (int sx2 = 0; sx2 < scale; sx2++) {
+                            if (!Double.isInfinite(depth[row + sx2])) continue;
+                            tmp.set((x * scale + sx2 + 0.5) / fbW * 2 - 1, (fbYBase + sy2 + 0.5) / fbH * 2 - 1, 1.0);
+                            f.inverseViewProjection().transformProject(tmp);
+                            double dx = tmp.x - cam.x, dy = tmp.y - cam.y, dz = tmp.z - cam.z, dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                            dx /= dl; dy /= dl; dz /= dl;
+                            if (dy > 0 && cam.y > lod.maxTop + 1) continue;
+                            if (!lod.trace(cam.x, cam.y, cam.z, dx, dy, dz, start, lodFar, hit)) continue;
+                            double[] c = shade(lod, hit, shadowHit, cam, dx, dy, dz, sampleAngle, daylight, sunUp, sx, sy,
+                                    st, shaderOn, tint, alb);
+                            double dist = hit.water ? hit.waterT : hit.t;
+                            // The simple shader's haze, and the end of the distant terrain fading into the sky (clouds
+                            // included) that Camera Obscura drew behind it.
+                            double haze = shaderOn ? st.haze * (1 - Math.exp(-dist / 120.0)) : 0;
+                            double border = RealisticShader.smoothstep(lodFar * 0.55, lodFar * 0.99, dist);
+                            // Replace the background, also behind glass and water drawn over it (only the part that
+                            // shows through).
+                            int idx = row + sx2;
+                            int old = seeThrough.behind(idx, color[idx]);
+                            double t = seeThrough.transmittance(idx) * (1 - border);
+                            nr += (c[0] + (fogR - c[0]) * haze - ((old >> 16) & 255) / 255.0) * t;
+                            ng += (c[1] + (fogG - c[1]) * haze - ((old >> 8) & 255) / 255.0) * t;
+                            nb += (c[2] + (fogB - c[2]) * haze - (old & 255) / 255.0) * t;
+                            replaced++;
+                        }
                     }
+                    if (replaced == 0) continue;
+                    int i = y * w + x, p = px[i];
+                    double k = 1.0 / samples;
+                    double r = ((p >> 16) & 255) / 255.0 + nr * k;
+                    double g = ((p >> 8) & 255) / 255.0 + ng * k;
+                    double b = (p & 255) / 255.0 + nb * k;
+                    px[i] = 0xFF000000 | to8(r) << 16 | to8(g) << 8 | to8(b);
                 }
-                if (replaced == 0) continue;
-                int i = y * w + x, p = px[i];
-                double k = 1.0 / samples;
-                double r = ((p >> 16) & 255) / 255.0 + nr * k;
-                double g = ((p >> 8) & 255) / 255.0 + ng * k;
-                double b = (p & 255) / 255.0 + nb * k;
-                px[i] = 0xFF000000 | to8(r) << 16 | to8(g) << 8 | to8(b);
-            }
-        }
+            };
+        });
     }
 
     /** sRGB colour of a distant block, lit like Camera Obscura lights blocks up close (plus water over it). */

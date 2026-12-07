@@ -29,14 +29,30 @@ public final class GBuffer {
     /** For each framebuffer column and row: the output pixel's column and row, and the sample's column and row. */
     private final int[] outX, sampleX, outY, sampleY;
 
-    /** Opaque: texture colour times tint (sRGB, alpha unused), normal (packed), lights (packed), Camera Obscura's light. */
+    /**
+     * Opaque: texture colour times tint (sRGB, alpha unused), normal (packed), lights (packed, with the sample of the
+     * block the surface was recorded at in the top byte), Camera Obscura's light.
+     */
     final int[] albedo, normal, light;
     final float[] coLight;
-    /** Which sample of the block the opaque surface was recorded at. */
-    final byte[] opaqueSample;
-    /** Translucent: colour with alpha, normal, lights, distance from the camera (infinite = none). */
-    final int[] tAlbedo, tNormal, tLight;
-    final float[] tDist;
+    /**
+     * Translucent surfaces, in tiles of {@link #TILE} pixels square made where the first one is drawn: water and glass
+     * usually cover a small part of the picture, and every pixel's would take 100 MB at 4K.
+     */
+    private final Translucent[] translucent;
+    private final int tilesX;
+    private static final int TILE_SHIFT = 6, TILE = 1 << TILE_SHIFT;
+
+    /** Colour with alpha, normal, sky light (as in {@link #sky}), distance from the camera (infinite = none). */
+    private static final class Translucent {
+        final int[] albedo = new int[TILE * TILE], normal = new int[TILE * TILE];
+        final byte[] sky = new byte[TILE * TILE];
+        final float[] dist = new float[TILE * TILE];
+
+        Translucent() {
+            Arrays.fill(dist, Float.POSITIVE_INFINITY);
+        }
+    }
 
     GBuffer(int width, int height, int scale, int fbWidth) {
         this.width = width;
@@ -67,13 +83,9 @@ public final class GBuffer {
         normal = new int[n];
         light = new int[n];
         coLight = new float[n];
-        opaqueSample = new byte[n];
-        tAlbedo = new int[n];
-        tNormal = new int[n];
-        tLight = new int[n];
-        tDist = new float[n];
+        tilesX = (width + TILE - 1) >> TILE_SHIFT;
+        translucent = new Translucent[tilesX * ((height + TILE - 1) >> TILE_SHIFT)];
         Arrays.fill(coLight, -1); // -1 = no opaque surface
-        Arrays.fill(tDist, Float.POSITIVE_INFINITY);
     }
 
     public static @Nullable GBuffer active() {
@@ -92,6 +104,38 @@ public final class GBuffer {
         return coLight[i] >= 0;
     }
 
+    private @Nullable Translucent tile(int x, int y) {
+        return translucent[(y >> TILE_SHIFT) * tilesX + (x >> TILE_SHIFT)];
+    }
+
+    private static int inTile(int x, int y) {
+        return (y & (TILE - 1)) << TILE_SHIFT | (x & (TILE - 1));
+    }
+
+    /** The distance to the translucent surface at pixel (x, y), infinite where there is none. */
+    float tDist(int x, int y) {
+        Translucent t = tile(x, y);
+        return t == null ? Float.POSITIVE_INFINITY : t.dist[inTile(x, y)];
+    }
+
+    /** These three only where {@link #tDist} is finite. */
+    int tAlbedo(int x, int y) {
+        return tile(x, y).albedo[inTile(x, y)];
+    }
+
+    int tNormal(int x, int y) {
+        return tile(x, y).normal[inTile(x, y)];
+    }
+
+    int tSky(int x, int y) {
+        return tile(x, y).sky[inTile(x, y)];
+    }
+
+    /** Which sample of the block the opaque surface was recorded at. */
+    int opaqueSample(int i) {
+        return light[i] >>> 24;
+    }
+
     /**
      * Called for every fragment that passed the depth test, with the colour Camera Obscura's terrain shader
      * returned for it. (fx, fy) is its place in the framebuffer (rows bottom-up).
@@ -107,7 +151,7 @@ public final class GBuffer {
         if (alpha == 0) return; // cut-out part of a texture: nothing is drawn
         if (alpha == 255) {
             // A surface at a sample further from the centre than the one already kept doesn't replace it.
-            if (hasOpaque(i) && sample != opaqueSample[i] && rank[sample] > rank[opaqueSample[i]]) return;
+            if (hasOpaque(i) && sample != opaqueSample(i) && rank[sample] > rank[opaqueSample(i)]) return;
         } else if (sample != centre) {
             return;
         }
@@ -118,23 +162,25 @@ public final class GBuffer {
         int g = ((tex >> 8) & 255) * ARGB.green(tint) / 255;
         int b = (tex & 255) * ARGB.blue(tint) / 255;
         int packedNormal = packNormal(in.normalX, in.normalY, in.normalZ);
-        int packedLight = unit8(in.skyLight) | unit8(in.blockLight) << 8 | unit8(in.ao) << 16;
+        int skyLight = unit8(in.skyLight);
         double dx = in.worldX - uniforms.cameraPos.x, dy = in.worldY - uniforms.cameraPos.y, dz = in.worldZ - uniforms.cameraPos.z;
         float dist = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+        Translucent t = tile(ox, oy);
+        int ti = inTile(ox, oy);
 
         if (alpha == 255) {
             albedo[i] = 0xFF000000 | r << 16 | g << 8 | b;
             normal[i] = packedNormal;
-            light[i] = packedLight;
+            light[i] = skyLight | unit8(in.blockLight) << 8 | unit8(in.ao) << 16 | sample << 24;
             coLight[i] = (float) matteLight(in, uniforms);
-            opaqueSample[i] = (byte) sample;
             // An opaque surface drawn later in front of a translucent one (entities are drawn late) hides it.
-            if (sample == centre && dist < tDist[i]) tDist[i] = Float.POSITIVE_INFINITY;
-        } else if (dist < tDist[i]) {
-            tAlbedo[i] = alpha << 24 | r << 16 | g << 8 | b;
-            tNormal[i] = packedNormal;
-            tLight[i] = packedLight;
-            tDist[i] = dist;
+            if (sample == centre && t != null && dist < t.dist[ti]) t.dist[ti] = Float.POSITIVE_INFINITY;
+        } else if (dist < (t == null ? Float.POSITIVE_INFINITY : t.dist[ti])) {
+            if (t == null) t = translucent[(oy >> TILE_SHIFT) * tilesX + (ox >> TILE_SHIFT)] = new Translucent();
+            t.albedo[ti] = alpha << 24 | r << 16 | g << 8 | b;
+            t.normal[ti] = packedNormal;
+            t.sky[ti] = (byte) skyLight;
+            t.dist[ti] = dist;
         }
     }
 

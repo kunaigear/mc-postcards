@@ -114,6 +114,7 @@ final class CameraRenderer {
                 RenderFlags.noFog(lodOn);
                 try {
                     image = renderer.render();
+                    meshes.clear();
                 } finally {
                     GBuffer.deactivate();
                     SeeThrough.deactivate();

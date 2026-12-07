@@ -59,14 +59,14 @@ The report is printed at the end and saved in `run/benchmark/reports/`. It has o
 | Column | Meaning |
 |---|---|
 | time | From queueing the render until the picture was saved. |
-| cpu, alloc | CPU time and allocation of the render thread. Chunk loading runs on the server thread and isn't counted. |
+| cpu, alloc | CPU time and allocation of the render threads. Chunk loading runs on the server thread and isn't counted. |
 | hitches | Ticks that started more than 100 ms after the one before, which players can notice. |
 | worst s TPS | Ticks in the slowest full second. |
 | longest tick | The slowest tick, in ms. |
 | GC pauses | Count, longest and total, in ms. |
 | loading, building, drawing, lod, shading | Time in each render stage. Encoding counts as shading. |
 
-Next to each report is a `.csv` with one line per render, which also has the render thread's CPU time per stage.
+Next to each report is a `.csv` with one line per render, which also has the render threads' CPU time per stage.
 
 Every run uses the same scene and settings, with the build's default config minus the daily schedule and with
 `fullSpeedWhenEmpty` off (nobody joins), at noon in clear weather. Compare runs on the same machine and limits. The

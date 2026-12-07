@@ -46,7 +46,7 @@ final class SimpleShader {
     static void apply(BufferedImage image, Frame f, Level level, PostcardsConfig.ShaderSettings st) {
         int w = image.getWidth(), h = image.getHeight();
         int[] px = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale();
 
         // Sun direction and daylight, computed the same way Camera Obscura lights its sky.
@@ -62,70 +62,72 @@ final class SimpleShader {
         int maxY = LoadedChunks.highestBlock(level);
         LightBlockers blockers = new LightBlockers(level);
         blockers.aim(sx, sz, MAX_SHADOW_STEPS, Mth.floor(f.camera().x) >> 4, Mth.floor(f.camera().z) >> 4, (int) Math.ceil(f.fogEnd() / 16) + 1);
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 
         double fogR = ((f.fogColor() >> 16) & 255) / 255.0, fogG = ((f.fogColor() >> 8) & 255) / 255.0, fogB = (f.fogColor() & 255) / 255.0;
-        Vector3d world = new Vector3d();
 
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            // The framebuffer is stored bottom-up; sample the centre of each supersampled block.
-            int fbY = (h - 1 - y) * scale + scale / 2;
-            double ndcY = (fbY + 0.5) / fbH * 2 - 1;
-            for (int x = 0; x < w; x++) {
-                int fbX = x * scale + scale / 2;
-                double d = depth[fbY * fbW + fbX];
-                if (Double.isInfinite(d)) continue; // sky
+        Parallel.rows(h, () -> {
+            BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            Vector3d world = new Vector3d();
+            LightBlockers.View view = blockers.view();
+            return y -> {
+                // The framebuffer is stored bottom-up; sample the centre of each supersampled block.
+                int fbY = (h - 1 - y) * scale + scale / 2;
+                double ndcY = (fbY + 0.5) / fbH * 2 - 1;
+                for (int x = 0; x < w; x++) {
+                    int fbX = x * scale + scale / 2;
+                    double d = depth[fbY * fbW + fbX];
+                    if (Double.isInfinite(d)) continue; // sky
 
-                world.set((fbX + 0.5) / fbW * 2 - 1, ndcY, d);
-                f.inverseViewProjection().transformProject(world);
-                double dx = f.camera().x - world.x, dy = f.camera().y - world.y, dz = f.camera().z - world.z;
-                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                double fog = Math.clamp((f.fogEnd() - dist) / (f.fogEnd() - f.fogStart()), 0, 1);
-                if (fog <= 0.02) continue; // hidden in fog anyway
+                    world.set((fbX + 0.5) / fbW * 2 - 1, ndcY, d);
+                    f.inverseViewProjection().transformProject(world);
+                    double dx = f.camera().x - world.x, dy = f.camera().y - world.y, dz = f.camera().z - world.z;
+                    double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    double fog = Math.clamp((f.fogEnd() - dist) / (f.fogEnd() - f.fogStart()), 0, 1);
+                    if (fog <= 0.02) continue; // hidden in fog anyway
 
-                // Step slightly towards the camera so we start in the air in front of the visible face.
-                double inv = 0.03 / Math.max(dist, 1e-6);
-                double ox = world.x + dx * inv, oy = world.y + dy * inv, oz = world.z + dz * inv;
+                    // Step slightly towards the camera so we start in the air in front of the visible face.
+                    double inv = 0.03 / Math.max(dist, 1e-6);
+                    double ox = world.x + dx * inv, oy = world.y + dy * inv, oz = world.z + dz * inv;
 
-                int c = px[y * w + x];
-                double r = ((c >> 16) & 255) / 255.0, g = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
+                    int c = px[y * w + x];
+                    double r = ((c >> 16) & 255) / 255.0, g = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
 
-                if (sunUp > 0) {
-                    cursor.set(Mth.floor(ox), Mth.floor(oy), Mth.floor(oz));
-                    double sky = skyLight.getLightValue(cursor) / 15.0;
-                    double weight = sky * sunUp * fog;
-                    if (weight > 0) {
-                        if (inShadow(blockers, ox, oy, oz, sx, sy, sz, maxY)) {
-                            double s = st.shadowStrength * weight;
-                            r *= 1 - s;
-                            g *= 1 - s * 0.92;
-                            b *= 1 - s * 0.72; // shadows lean blue (skylight)
-                        } else {
-                            double warm = st.sunWarmth * weight;
-                            r *= 1 + warm;
-                            g *= 1 + warm * 0.55;
-                            b *= 1 - warm * 0.25;
+                    if (sunUp > 0) {
+                        cursor.set(Mth.floor(ox), Mth.floor(oy), Mth.floor(oz));
+                        double sky = skyLight.getLightValue(cursor) / 15.0;
+                        double weight = sky * sunUp * fog;
+                        if (weight > 0) {
+                            if (inShadow(view, ox, oy, oz, sx, sy, sz, maxY)) {
+                                double s = st.shadowStrength * weight;
+                                r *= 1 - s;
+                                g *= 1 - s * 0.92;
+                                b *= 1 - s * 0.72; // shadows lean blue (skylight)
+                            } else {
+                                double warm = st.sunWarmth * weight;
+                                r *= 1 + warm;
+                                g *= 1 + warm * 0.55;
+                                b *= 1 - warm * 0.25;
+                            }
                         }
                     }
+
+                    // Aerial perspective: distant terrain picks up a bit of the sky's colour.
+                    double haze = st.haze * (1 - Math.exp(-dist / 120.0));
+                    r += (fogR - r) * haze;
+                    g += (fogG - g) * haze;
+                    b += (fogB - b) * haze;
+
+                    px[y * w + x] = rgb(r, g, b);
                 }
-
-                // Aerial perspective: distant terrain picks up a bit of the sky's colour.
-                double haze = st.haze * (1 - Math.exp(-dist / 120.0));
-                r += (fogR - r) * haze;
-                g += (fogG - g) * haze;
-                b += (fogB - b) * haze;
-
-                px[y * w + x] = rgb(r, g, b);
-            }
-        }
+            };
+        });
 
         if (st.bloom > 0) bloom(px, w, h, st.bloom);
         grade(px, w, h, st);
     }
 
     /** Amanatides-Woo voxel walk towards the sun. True if an opaque block (or leaves) is in the way. */
-    private static boolean inShadow(LightBlockers blockers, double ox, double oy, double oz, double dx, double dy, double dz, int maxY) {
+    private static boolean inShadow(LightBlockers.View blockers, double ox, double oy, double oz, double dx, double dy, double dz, int maxY) {
         int x = Mth.floor(ox), y = Mth.floor(oy), z = Mth.floor(oz);
         int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
         double tDeltaX = dx == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dx);
@@ -183,7 +185,7 @@ final class SimpleShader {
             blur(g, bw, bh, 3);
             blur(b, bw, bh, 3);
         }
-        for (int y = 0; y < h; y++) {
+        Parallel.rows(h, () -> y -> {
             int by = Math.min(bh - 1, y / q);
             for (int x = 0; x < w; x++) {
                 int i = by * bw + Math.min(bw - 1, x / q);
@@ -192,7 +194,7 @@ final class SimpleShader {
                         ((c >> 8) & 255) / 255.0 + g[i] * amount,
                         (c & 255) / 255.0 + b[i] * amount);
             }
-        }
+        });
     }
 
     private static void blur(float[] a, int w, int h, int radius) {
@@ -224,7 +226,7 @@ final class SimpleShader {
     /** Contrast, saturation and a vignette. */
     private static void grade(int[] px, int w, int h, PostcardsConfig.ShaderSettings st) {
         double cx = w / 2.0, cy = h / 2.0, maxR = Math.sqrt(cx * cx + cy * cy);
-        for (int y = 0; y < h; y++) {
+        Parallel.rows(h, () -> y -> {
             for (int x = 0; x < w; x++) {
                 int c = px[y * w + x];
                 double r = ((c >> 16) & 255) / 255.0, g = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
@@ -239,7 +241,7 @@ final class SimpleShader {
                 double v = 1 - st.vignette * Math.pow(Math.min(1, Math.sqrt(dx * dx + dy * dy)), 2.2);
                 px[y * w + x] = rgb(r * v, g * v, b * v);
             }
-        }
+        });
     }
 
     private static int rgb(double r, double g, double b) {

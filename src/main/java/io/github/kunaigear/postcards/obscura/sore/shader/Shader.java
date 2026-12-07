@@ -51,9 +51,17 @@ public interface Shader {
         out.v = model.mesh.uvs[index * 2 + 1];
         out.texture = model.textureForVertex(index);
 
-        out.ao = model.ao == null ? 1 : model.ao[index];
-        out.skyLight = model.skyLight == null ? 1 : model.skyLight.length == 1 ? model.skyLight[0] : model.skyLight[index];
-        out.blockLight = model.blockLight == null ? 1 : model.blockLight.length == 1 ? model.blockLight[0] : model.blockLight[index];
+        short[] blockLights = model.blockLights;
+        if (blockLights != null) {
+            int l = blockLights[index];
+            out.ao = Model.CORNER[l >> 8];
+            out.skyLight = Model.LEVEL[l & 15];
+            out.blockLight = Model.LEVEL[l >> 4 & 15];
+        } else {
+            out.ao = 1;
+            out.skyLight = model.skyLight == null ? 1 : model.skyLight.length == 1 ? model.skyLight[0] : model.skyLight[index];
+            out.blockLight = model.blockLight == null ? 1 : model.blockLight.length == 1 ? model.blockLight[0] : model.blockLight[index];
+        }
 
         out.tint = model.mesh.tintIndices == null || model.mesh.tintIndices[index] == -1 ? 0xFF__FF_FF_FF : uniforms.tints.getInt(model.mesh.tintIndices[index]);
 

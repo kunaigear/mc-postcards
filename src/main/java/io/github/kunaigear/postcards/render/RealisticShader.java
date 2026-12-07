@@ -23,6 +23,7 @@ import org.joml.Vector3d;
 
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.util.function.IntConsumer;
 
 /**
  * The "realistic" shader: relights the frame from the {@link GBuffer} in high dynamic range, in the style of
@@ -47,6 +48,8 @@ final class RealisticShader {
     /** Reach (blocks) and samples of the screen-space ambient occlusion. */
     private static final double AO_RADIUS = 3.5;
     private static final int AO_SAMPLES = 8;
+    /** The exposure is metered on every this many pixels. */
+    private static final int METER_STEP = 7;
     /**
      * The sample spiral, with a different rotation for each pixel of a 4x4 tile (the blur averages them): for each
      * rotation and sample, the direction, and each sample's distance as a fraction of the radius.
@@ -85,9 +88,10 @@ final class RealisticShader {
         int fbW = f.framebuffer().width, fbH = f.framebuffer().height, scale = f.scale();
         int samples = scale * scale;
         Vector3d cam = f.camera();
-        double[] depth = f.framebuffer().getDepthBuffer();
+        float[] depth = f.framebuffer().getDepthBuffer();
         short[] bgMask = backgroundSamples(depth, w, h, fbW, scale);
         ViewRays rays = new ViewRays(f.inverseViewProjection(), cam);
+        PixelRays pixelRays = new PixelRays(rays, gb, w, h, fbW, fbH);
         double renderDistance = f.fogEnd();
 
         // Sun, moon and weather, from the same values Minecraft uses for its own sky.
@@ -114,8 +118,6 @@ final class RealisticShader {
         // Where the world fades into the sky: the end of the distant terrain if there is any.
         double fadeEnd = lod != null ? lodFar : renderDistance;
         double lodStart = renderDistance * 0.75;
-        LodTerrain.Hit lodHit = new LodTerrain.Hit(), shadowHit = new LodTerrain.Hit();
-        Reference2IntOpenHashMap<BlockState> materials = new Reference2IntOpenHashMap<>();
         LodTerrain.Horizon horizon = lod != null ? lod.horizon(cam.x, cam.y, cam.z, lodStart * 0.7) : null;
 
         // The light that casts shadows: the sun by day, the moon by night.
@@ -124,56 +126,61 @@ final class RealisticShader {
         double[] lightIrr = sunLight ? atm.sunIrradiance : atm.moonIrradiance;
         double lightUp = Math.clamp(ly / 0.06, 0, 1);
 
-        ChunkMeshCache.FastBlockGetter blocks = new ChunkMeshCache.FastBlockGetter(level);
-        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         int maxY = LoadedChunks.highestBlock(level);
         LightBlockers blockers = new LightBlockers(level);
         blockers.aim(lx, lz, MAX_SHADOW_STEPS, Mth.floor(cam.x) >> 4, Mth.floor(cam.z) >> 4, (int) Math.ceil(renderDistance / 16) + 1);
 
         // Pass 1: positions and shadows for every opaque pixel.
-        float[] dist = new float[n], shadow = new float[n], vdx = new float[n], vdy = new float[n], vdz = new float[n];
+        float[] dist = new float[n], shadow = new float[n];
         byte[] mat = new byte[n];
-        BlockState lastState = null;
-        int lastMat = SOLID;
-        double[] ray = new double[3];
-        Vector3d tmp = new Vector3d();
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                // The sample the G-buffer kept the opaque surface at (the centre one if there is none).
-                int os = gb.hasOpaque(i) ? gb.opaqueSample[i] : gb.centre;
-                int fbX = x * scale + os % scale, fbY = (h - 1 - y) * scale + os / scale;
-                rays.through((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, ray);
-                vdx[i] = (float) ray[0]; vdy[i] = (float) ray[1]; vdz[i] = (float) ray[2];
-                // An opaque surface drawn without depth leaves the background showing there.
-                if (!gb.hasOpaque(i) || (bgMask[i] >> os & 1) != 0) {
-                    dist[i] = Float.POSITIVE_INFINITY;
-                    continue;
+        Parallel.rows(h, () -> new IntConsumer() {
+            // Not the local: that one is cleared below to free the buffer.
+            final float[] depthBuffer = f.framebuffer().getDepthBuffer();
+            final ChunkMeshCache.FastBlockGetter blocks = new ChunkMeshCache.FastBlockGetter(level);
+            final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            final LightBlockers.View view = blockers.view();
+            final double[] ray = new double[3];
+            final Vector3d tmp = new Vector3d();
+            BlockState lastState = null;
+            int lastMat = SOLID;
+
+            @Override
+            public void accept(int y) {
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    // The sample the G-buffer kept the opaque surface at (the centre one if there is none).
+                    int os = gb.hasOpaque(i) ? gb.opaqueSample(i) : gb.centre;
+                    int fbX = x * scale + os % scale, fbY = (h - 1 - y) * scale + os / scale;
+                    // An opaque surface drawn without depth leaves the background showing there.
+                    if (!gb.hasOpaque(i) || (bgMask[i] >> os & 1) != 0) {
+                        dist[i] = Float.POSITIVE_INFINITY;
+                        continue;
+                    }
+                    pixelRays.at(x, y, ray);
+                    // Through the frame's own matrices: they're in floats, so far from the origin their eye isn't quite cam.
+                    tmp.set((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, depthBuffer[fbY * fbW + fbX]);
+                    f.inverseViewProjection().transformProject(tmp);
+                    double ox = tmp.x, oy = tmp.y, oz = tmp.z;
+                    dist[i] = (float) Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
+                    int np = gb.normal[i];
+                    double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
+                    if (nx * ray[0] + ny * ray[1] + nz * ray[2] > 0) { nx = -nx; ny = -ny; nz = -nz; }
+                    BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
+                    int m;
+                    if (state.isAir()) {
+                        m = leavesAround(view, ox, oy, oz) ? LEAVES : SOLID;
+                    } else {
+                        if (state != lastState) { lastState = state; lastMat = material(state); }
+                        m = lastMat;
+                    }
+                    mat[i] = (byte) m;
+                    if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
+                    double ndl = nx * lx + ny * ly + nz * lz;
+                    if (ndl <= 0 && m == SOLID) continue;
+                    shadow[i] = (float) transmittanceToLight(view, ox + nx * 0.03, oy + ny * 0.03, oz + nz * 0.03, lx, ly, lz, maxY);
                 }
-                // Through the frame's own matrices: they're in floats, so far from the origin their eye isn't quite cam.
-                tmp.set((fbX + 0.5) / fbW * 2 - 1, (fbY + 0.5) / fbH * 2 - 1, depth[fbY * fbW + fbX]);
-                f.inverseViewProjection().transformProject(tmp);
-                double ox = tmp.x, oy = tmp.y, oz = tmp.z;
-                dist[i] = (float) Math.sqrt((ox - cam.x) * (ox - cam.x) + (oy - cam.y) * (oy - cam.y) + (oz - cam.z) * (oz - cam.z));
-                int np = gb.normal[i];
-                double nx = GBuffer.nx(np), ny = GBuffer.ny(np), nz = GBuffer.nz(np);
-                if (nx * vdx[i] + ny * vdy[i] + nz * vdz[i] > 0) { nx = -nx; ny = -ny; nz = -nz; }
-                BlockState state = blocks.getBlockState(cursor.set(Mth.floor(ox - nx * 0.02), Mth.floor(oy - ny * 0.02), Mth.floor(oz - nz * 0.02)));
-                int m;
-                if (state.isAir()) {
-                    m = leavesAround(blockers, ox, oy, oz) ? LEAVES : SOLID;
-                } else {
-                    if (state != lastState) { lastState = state; lastMat = material(state); }
-                    m = lastMat;
-                }
-                mat[i] = (byte) m;
-                if (lightUp <= 0 || GBuffer.sky(gb.light[i]) <= 0.01) continue;
-                double ndl = nx * lx + ny * ly + nz * lz;
-                if (ndl <= 0 && m == SOLID) continue;
-                shadow[i] = (float) transmittanceToLight(blockers, ox + nx * 0.03, oy + ny * 0.03, oz + nz * 0.03, lx, ly, lz, maxY);
             }
-        }
+        });
 
         // The rest needs only the background samples: free the depth buffer, it's large at 4K.
         depth = null;
@@ -181,8 +188,8 @@ final class RealisticShader {
 
         // Pass 2: soften the shadows (depth-aware blur), so edges look like a real sun's penumbra.
         int radius = (int) Math.round(Math.max(1, w / 1300.0) * st.shadowSoftness);
-        if (radius > 0) shadow = softenShadows(shadow, dist, w, h, radius);
-        float[] occlusion = ambientOcclusion(dist, vdx, vdy, vdz, gb, mat, w, h, f.sampleAngle() * scale);
+        if (radius > 0) softenShadows(shadow, dist, w, h, radius);
+        Occlusion occlusion = ambientOcclusion(dist, pixelRays, gb, mat, w, h, f.sampleAngle() * scale);
 
         // Clouds behind everything that isn't solid near terrain, at half resolution (they're soft anyway).
         sky.prepareClouds(rays, w, h, dist, bgMask, fadeEnd * 0.55);
@@ -190,30 +197,43 @@ final class RealisticShader {
 
         // Pass 3: lighting.
         float[] hr = new float[n], hg = new float[n], hb = new float[n];
-        boolean[] surface = new boolean[n];
-        float[] meter = new float[n];
+        // For the exposure, which is metered on every METER_STEP-th pixel.
+        boolean[] surface = new boolean[(n + METER_STEP - 1) / METER_STEP];
+        float[] meter = new float[surface.length];
         // How much open sky each pixel shows, where the sun's light comes through (for sun rays).
         float[] open = new float[n];
-        double[] c = new double[3], s = new double[3], amb = new double[3], opq = new double[3], haze = new double[3], d = new double[3];
-        double[] scratch = new double[3], sd = new double[3], skyC = new double[3], c2 = new double[3], tint = new double[3], lodAlb = new double[3];
-        double[] surfAlb = new double[3];
-        Texels texels = new Texels(blocks, f.sampleAngle() * scale);
+        // The distance to whatever each shaded pixel shows (for reflections).
+        float[] shown = new float[n];
         // Angle covered by one supersample, for choosing how detailed distant textures are.
         double sampleAngle = f.sampleAngle();
-        // From here on, dist holds the distance to whatever each shaded pixel shows (for reflections).
-        Reflections ssr = new Reflections(f, w, h, hr, hg, hb, dist);
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            ssr.startRow(y);
-            int fbYBase = (h - 1 - y) * scale;
-            for (int x = 0; x < w; x++) {
+        Reflections reflections = new Reflections(f, w, h, hr, hg, hb, shown);
+        Sky sharedSky = sky;
+        class Lighting {
+            final double[] c = new double[3], s = new double[3], amb = new double[3], opq = new double[3], haze = new double[3], d = new double[3];
+            final double[] scratch = new double[3], sd = new double[3], skyC = new double[3], c2 = new double[3], tint = new double[3], lodAlb = new double[3];
+            final double[] surfAlb = new double[3];
+            final ChunkMeshCache.FastBlockGetter blocks = new ChunkMeshCache.FastBlockGetter(level);
+            final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            final Texels texels = new Texels(blocks, f.sampleAngle() * scale);
+            final LodTerrain.Hit lodHit = new LodTerrain.Hit(), shadowHit = new LodTerrain.Hit();
+            final Reference2IntOpenHashMap<BlockState> materials = new Reference2IntOpenHashMap<>();
+            final Sky sky = sharedSky.fork();
+            final Reflections.Tracer ssr;
+
+            Lighting(boolean recording) {
+                ssr = reflections.tracer(recording);
+            }
+
+            void pixel(int x, int y) {
+                ssr.startPixel(y);
+                int fbYBase = (h - 1 - y) * scale;
                 int i = y * w + x;
-                d[0] = vdx[i]; d[1] = vdy[i]; d[2] = vdz[i];
+                pixelRays.at(x, y, d);
 
                 // Background (sky) samples in this pixel's supersampled block, and the colour behind them.
                 int bgBits = bgMask[i], bg = Integer.bitCount(bgBits & 0xFFFF);
                 boolean opaque = Float.isFinite(dist[i]);
-                boolean translucent = gb.tDist[i] < (opaque ? dist[i] : Float.POSITIVE_INFINITY);
+                boolean translucent = gb.tDist(x, y) < (opaque ? dist[i] : Float.POSITIVE_INFINITY);
                 // What's behind the near terrain: distant (LOD) terrain where a ray finds some, otherwise the sky.
                 // Traced for every background sample of the supersampled block, so its edges are as smooth as the
                 // near terrain's.
@@ -258,12 +278,12 @@ final class RealisticShader {
                 }
                 if (!opaque && !translucent) {
                     store(hr, hg, hb, i, s);
-                    dist[i] = (float) lodDist;
-                    if (lodBg) {
-                        surface[i] = true;
-                        meter[i] = (float) lodMeter;
+                    shown[i] = (float) lodDist;
+                    if (lodBg && i % METER_STEP == 0) {
+                        surface[i / METER_STEP] = true;
+                        meter[i / METER_STEP] = (float) lodMeter;
                     }
-                    continue;
+                    return;
                 }
 
                 // Surface colour. Where Camera Obscura's light is reliable, divide it out of the anti-aliased
@@ -279,9 +299,9 @@ final class RealisticShader {
                 }
 
                 // Water in front of the opaque surface (or of the background).
-                double td = gb.tDist[i];
+                double td = gb.tDist(x, y);
                 double wx = cam.x + d[0] * td, wy = cam.y + d[1] * td, wz = cam.z + d[2] * td;
-                int tnp = gb.tNormal[i];
+                int tnp = translucent ? gb.tNormal(x, y) : 0;
                 double tnx = GBuffer.nx(tnp), tny = GBuffer.ny(tnp), tnz = GBuffer.nz(tnp);
                 boolean water = translucent && blocks.getBlockState(cursor.set(Mth.floor(wx - tnx * 0.02), Mth.floor(wy - tny * 0.02),
                         Mth.floor(wz - tnz * 0.02))).getFluidState().is(FluidTags.WATER);
@@ -306,28 +326,28 @@ final class RealisticShader {
                     // The gaps between leaves are shaded by the leaves around them.
                     double sun = shadow[i] * (0.7 + 0.3 * cavity);
                     if (water && sun > 0) sun *= caustics(ox, oz, wy - oy, lx, ly, lz);
-                    shadeOpaque(gb, i, mat[i], texels.normal, Math.min(occlusion[i], 0.5 + 0.5 * cavity), d, ox, oy, oz, surfAlb[0], surfAlb[1],
+                    shadeOpaque(gb, i, mat[i], texels.normal, Math.min(occlusion.at(x, y, dist[i]), 0.5 + 0.5 * cavity), d, ox, oy, oz, surfAlb[0], surfAlb[1],
                             surfAlb[2], sun, atm, sky, st, blocks, cursor, lx, ly, lz, lightIrr, lightUp, translucent, amb, opq);
                     surfDist = dist[i];
                 } else {
                     // Glass or water with nothing near behind it: it's in front of the background.
                     opq[0] = s[0]; opq[1] = s[1]; opq[2] = s[2];
-                    surfDist = gb.tDist[i];
+                    surfDist = gb.tDist(x, y);
                 }
 
                 if (translucent) {
                     if (water) {
-                        shadeWater(gb.tAlbedo[i], GBuffer.sky(gb.tLight[i]), d, td, wx, wy, wz, tnx, tny, tnz,
+                        shadeWater(gb.tAlbedo(x, y), GBuffer.sky(gb.tSky(x, y)), d, td, wx, wy, wz, tnx, tny, tnz,
                                 opaque ? dist[i] - td : Double.POSITIVE_INFINITY, opq, atm, sky, st, ssr, c);
                     } else {
-                        shadeGlass(gb, i, opq, atm, c);
+                        shadeGlass(gb, x, y, opq, atm, c);
                     }
                     surfDist = td;
                 } else {
                     c[0] = opq[0]; c[1] = opq[1]; c[2] = opq[2];
                 }
 
-                meter[i] = (float) (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
+                if (i % METER_STEP == 0) meter[i / METER_STEP] = (float) (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
                 applyHaze(x, y, c, d, surfDist, cam, sky, st, overcast, fadeEnd, haze);
 
                 // Background samples without a surface. Camera Obscura doesn't write depth for translucent surfaces,
@@ -335,13 +355,43 @@ final class RealisticShader {
                 double cover = opaque ? bg / (double) samples : 0;
                 for (int k = 0; k < 3; k++) c[k] += (s[k] - c[k]) * cover;
                 store(hr, hg, hb, i, c);
-                dist[i] = (float) (cover < 0.5 ? surfDist : lodDist);
-                surface[i] = cover < 0.5 || lodBg;
+                shown[i] = (float) (cover < 0.5 ? surfDist : lodDist);
+                if (i % METER_STEP == 0) surface[i / METER_STEP] = cover < 0.5 || lodBg;
+            }
+        }
+        // Reflections show other pixels, so they're traced once every pixel is shaded: until then, only note which
+        // pixels show one. Those whose reflection shows another of them go last, top to bottom, as they'd have been
+        // shaded one row after another.
+        Parallel.rows(h, () -> {
+            Lighting l = new Lighting(true);
+            return y -> {
+                for (int x = 0; x < w; x++) {
+                    l.pixel(x, y);
+                    if (l.ssr.traced) reflections.state[y * w + x] = Reflections.REFLECTS;
+                }
+            };
+        });
+        reflections.index();
+        Parallel.rows(h, () -> {
+            Lighting l = new Lighting(false);
+            return y -> {
+                for (int x = 0; x < w; x++) {
+                    if (reflections.state[y * w + x] == 0) continue;
+                    l.pixel(x, y);
+                    if (l.ssr.waits) reflections.state[y * w + x] = Reflections.WAITS;
+                }
+            };
+        });
+        Lighting last = new Lighting(false);
+        for (int y = 0; y < h; y++) {
+            Throttle.checkpoint();
+            for (int x = 0; x < w; x++) {
+                if (reflections.state[y * w + x] == Reflections.WAITS) last.pixel(x, y);
             }
         }
 
         if (st.sunRays > 0 && lightUp > 0 && sky.flat == null) {
-            sunRays(hr, hg, hb, open, vdx, vdy, vdz, w, h, f, lx, ly, lz, lightIrr, overcast, st);
+            sunRays(hr, hg, hb, open, pixelRays, w, h, f, lx, ly, lz, lightIrr, overcast, st);
         }
         finish(px, hr, hg, hb, surface, meter, w, h, st);
     }
@@ -351,7 +401,7 @@ final class RealisticShader {
      * air in between. Done in screen space, as a blur of the open sky towards the sun (as in GPU Gems 3), so the sun
      * has to be in front of the camera.
      */
-    private static void sunRays(float[] r, float[] g, float[] b, float[] open, float[] vdx, float[] vdy, float[] vdz,
+    private static void sunRays(float[] r, float[] g, float[] b, float[] open, PixelRays pixelRays,
                                 int w, int h, SimpleShader.Frame f, double lx, double ly, double lz, double[] lightIrr,
                                 double overcast, PostcardsConfig.RealisticSettings st) {
         Vector3d cam = f.camera();
@@ -373,8 +423,7 @@ final class RealisticShader {
         for (int i = 0; i < mask.length; i++) mask[i] /= q * q;
         int samples = 40;
         double decay = 0.965, sx = sunX / q - 0.5, sy = sunY / q - 0.5;
-        for (int y = 0; y < bh; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(bh, () -> y -> {
             for (int x = 0; x < bw; x++) {
                 double stepX = (sx - x) / samples * 0.95, stepY = (sy - y) / samples * 0.95;
                 double px = x, py = y, sum = 0, wt = 1, wsum = 0;
@@ -388,28 +437,31 @@ final class RealisticShader {
                 }
                 rays[y * bw + x] = (float) (sum / wsum);
             }
-        }
+        });
         // Stronger with a low sun (a longer path through the haze) and in hazy weather.
         double k = 0.016 * st.sunRays * st.haze * (1 + 1.5 * overcast) * (1 + 2 * (1 - smoothstep(0.05, 0.4, ly))) * visible;
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            double fy = Math.clamp((y + 0.5) / q - 0.5, 0, bh - 1);
-            int y0 = (int) fy, y1 = Math.min(bh - 1, y0 + 1);
-            double ty = fy - y0;
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                double fx = Math.clamp((x + 0.5) / q - 0.5, 0, bw - 1);
-                int x0 = (int) fx, x1 = Math.min(bw - 1, x0 + 1);
-                double tx = fx - x0;
-                double ray = (rays[y0 * bw + x0] * (1 - tx) + rays[y0 * bw + x1] * tx) * (1 - ty)
-                        + (rays[y1 * bw + x0] * (1 - tx) + rays[y1 * bw + x1] * tx) * ty;
-                double mu = vdx[i] * lx + vdy[i] * ly + vdz[i] * lz;
-                double phase = Sky.hg(mu, 0.72);
-                // The open sky already has its glow around the sun.
-                double a = ray * phase * k * (1 - 0.6 * open[i]);
-                r[i] += (float) (lightIrr[0] * a); g[i] += (float) (lightIrr[1] * a); b[i] += (float) (lightIrr[2] * a);
-            }
-        }
+        Parallel.rows(h, () -> {
+            double[] d = new double[3];
+            return y -> {
+                double fy = Math.clamp((y + 0.5) / q - 0.5, 0, bh - 1);
+                int y0 = (int) fy, y1 = Math.min(bh - 1, y0 + 1);
+                double ty = fy - y0;
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    double fx = Math.clamp((x + 0.5) / q - 0.5, 0, bw - 1);
+                    int x0 = (int) fx, x1 = Math.min(bw - 1, x0 + 1);
+                    double tx = fx - x0;
+                    double ray = (rays[y0 * bw + x0] * (1 - tx) + rays[y0 * bw + x1] * tx) * (1 - ty)
+                            + (rays[y1 * bw + x0] * (1 - tx) + rays[y1 * bw + x1] * tx) * ty;
+                    pixelRays.at(x, y, d);
+                    double mu = d[0] * lx + d[1] * ly + d[2] * lz;
+                    double phase = Sky.hg(mu, 0.72);
+                    // The open sky already has its glow around the sun.
+                    double a = ray * phase * k * (1 - 0.6 * open[i]);
+                    r[i] += (float) (lightIrr[0] * a); g[i] += (float) (lightIrr[1] * a); b[i] += (float) (lightIrr[2] * a);
+                }
+            };
+        });
     }
 
     /**
@@ -440,7 +492,7 @@ final class RealisticShader {
     private static double shadeLod(int x, int y, LodTerrain lod, LodTerrain.Hit hit, LodTerrain.Hit shadowHit, double[] d, Vector3d cam,
                                    Atmosphere atm, Sky sky, PostcardsConfig.RealisticSettings st, double lx, double ly,
                                    double lz, double[] lightIrr, double lightUp, double overcast, double fadeEnd,
-                                   double sampleAngle, Reflections ssr, double[] amb, double[] haze, double[] behind,
+                                   double sampleAngle, Reflections.Tracer ssr, double[] amb, double[] haze, double[] behind,
                                    double[] tint, double[] alb, Reference2IntOpenHashMap<BlockState> materials, double[] out) {
         double t = hit.t;
         behind[0] = behind[1] = behind[2] = 0;
@@ -569,7 +621,7 @@ final class RealisticShader {
      */
     private static void shadeWater(int tintArgb, double skyLight, double[] d, double viewDist, double wx, double wy, double wz,
                                    double nx, double ny, double nz, double depthBelow, double[] behind, Atmosphere atm, Sky sky,
-                                   PostcardsConfig.RealisticSettings st, Reflections ssr, double[] out) {
+                                   PostcardsConfig.RealisticSettings st, Reflections.Tracer ssr, double[] out) {
         if (ny > 0.5) {
             // Gentle waves. Further away they average out, and the water turns into a calmer mirror.
             double e = 0.04, calm = 1 / (1 + viewDist / 70);
@@ -612,13 +664,13 @@ final class RealisticShader {
     }
 
     /** Glass, ice and other translucent blocks: lit with the sky light only, blended over what's behind. */
-    private static void shadeGlass(GBuffer gb, int i, double[] behind, Atmosphere atm, double[] out) {
-        int ta = gb.tAlbedo[i];
+    private static void shadeGlass(GBuffer gb, int x, int y, double[] behind, Atmosphere atm, double[] out) {
+        int ta = gb.tAlbedo(x, y);
         double a = (ta >>> 24) / 255.0;
-        int np = gb.tNormal[i];
+        int np = gb.tNormal(x, y);
         double[] amb = new double[3];
         atm.ambient(GBuffer.nx(np), GBuffer.ny(np), GBuffer.nz(np), amb);
-        double skyVis = Math.pow(GBuffer.sky(gb.tLight[i]), 2);
+        double skyVis = Math.pow(GBuffer.sky(gb.tSky(x, y)), 2);
         double[] alb = {LINEAR_8[(ta >> 16) & 255], LINEAR_8[(ta >> 8) & 255], LINEAR_8[ta & 255]};
         for (int k = 0; k < 3; k++) {
             double lit = alb[k] / Math.PI * (amb[k] * skyVis + atm.sunIrradiance[k] * Math.max(0, atm.sy) * skyVis);
@@ -742,26 +794,27 @@ final class RealisticShader {
 
     /**
      * Screen-space reflections: follows a reflected ray through the picture and returns what it runs into, from the
-     * pixels already shaded (the rows above the current one; reflections on water mostly look upwards on screen).
+     * pixels already shaded (the rows above the pixel's own; reflections on water mostly look upwards on screen).
      */
     static final class Reflections {
+        /** {@link #state}: the pixel's shading traced a reflection; that reflection showed another such pixel. */
+        static final byte REFLECTS = 1, WAITS = 2;
         private static final int STEPS = 64;
         private final Matrix4d viewProjection;
         private final Vector3d cam;
         private final float[] r, g, b, dist;
         private final int w, h;
         private final double fx, fy, fz;
-        /** Rows before this one are shaded. */
-        private int row;
+        /** Per pixel: 0, {@link #REFLECTS} or {@link #WAITS}. */
+        final byte[] state;
         /**
-         * The nearest distance in the shaded rows of each tile of TILE x TILE pixels: a step nearer than that is in
-         * front of every surface there, which is found without reading the large dist array.
+         * Per row and column of tiles of TILE x TILE pixels: the nearest distance in the tile from its first row to
+         * this one. A step nearer than that is in front of every surface there, which is found without reading the
+         * large dist array.
          */
         private static final int TILE = 16;
         private final int tilesX;
-        private final float[] nearest;
-        /** The pixel of the last {@link #project}. */
-        private int px, py;
+        private float[] nearest;
 
         Reflections(SimpleShader.Frame f, int w, int h, float[] r, float[] g, float[] b, float[] dist) {
             this.viewProjection = new Matrix4d(f.inverseViewProjection()).invert();
@@ -772,85 +825,120 @@ final class RealisticShader {
             Vector3d centre = f.inverseViewProjection().transformProject(new Vector3d(0, 0, 1)).sub(cam).normalize();
             fx = centre.x; fy = centre.y; fz = centre.z;
             tilesX = (w + TILE - 1) / TILE;
-            nearest = new float[tilesX * ((h + TILE - 1) / TILE)];
-            java.util.Arrays.fill(nearest, Float.POSITIVE_INFINITY);
+            state = new byte[w * h];
         }
 
-        /** Rows before {@code y} are shaded and keep their distances from now on. */
-        void startRow(int y) {
-            if (y > 0) {
-                int prev = y - 1, tiles = prev / TILE * tilesX;
-                for (int x = 0; x < w; x++) {
-                    int t = tiles + x / TILE;
-                    nearest[t] = Math.min(nearest[t], dist[prev * w + x]);
+        /** {@code recording}: only note which pixels trace a reflection, returning a black one that hides the sky. */
+        Tracer tracer(boolean recording) {
+            return new Tracer(recording);
+        }
+
+        /** Once every pixel has its distance, and before tracing reflections. */
+        void index() {
+            float[] near = new float[tilesX * h];
+            Parallel.rows((h + TILE - 1) / TILE, () -> ty -> {
+                for (int y = ty * TILE; y < Math.min(h, ty * TILE + TILE); y++) {
+                    int o = y * tilesX;
+                    if (y == ty * TILE) java.util.Arrays.fill(near, o, o + tilesX, Float.POSITIVE_INFINITY);
+                    else System.arraycopy(near, o - tilesX, near, o, tilesX);
+                    for (int x = 0; x < w; x++) {
+                        int t = o + x / TILE;
+                        near[t] = Math.min(near[t], dist[y * w + x]);
+                    }
                 }
-            }
-            row = y;
+            });
+            nearest = near;
         }
 
-        /** Returns how much of the reflection was found (0-1, fading towards the picture's edges) and its colour. */
-        double trace(double ox, double oy, double oz, double dx, double dy, double dz, double[] out) {
-            // The ray relative to the camera and in clip space, where both are linear in t.
-            Matrix4d m = viewProjection;
-            qx = ox - cam.x; qy = oy - cam.y; qz = oz - cam.z;
-            this.dx = dx; this.dy = dy; this.dz = dz;
-            front = qx * fx + qy * fy + qz * fz; frontD = dx * fx + dy * fy + dz * fz;
-            clipX = m.m00() * ox + m.m10() * oy + m.m20() * oz + m.m30(); clipXD = m.m00() * dx + m.m10() * dy + m.m20() * dz;
-            clipY = m.m01() * ox + m.m11() * oy + m.m21() * oz + m.m31(); clipYD = m.m01() * dx + m.m11() * dy + m.m21() * dz;
-            clipW = m.m03() * ox + m.m13() * oy + m.m23() * oz + m.m33(); clipWD = m.m03() * dx + m.m13() * dy + m.m23() * dz;
-            double t = 0, dt = 0.35, prevT = 0;
-            for (int s = 0; s < STEPS; s++) {
-                prevT = t;
-                t += dt;
-                dt *= 1.13;
-                int j = project(t);
-                if (j == -1) return 0;
-                if (j == -2) continue;
-                double rd2 = distance2(t);
-                float near = nearest[py / TILE * tilesX + px / TILE];
-                if (rd2 < (double) near * near) continue;
-                double sd = dist[j];
-                if (!Double.isFinite(sd)) continue;
-                if (rd2 < sd * sd) continue;
-                if (Math.sqrt(rd2) - sd > Math.max(1.5, sd * 0.04) + dt * 1.5) continue; // passed behind something
-                // Narrow down where the ray meets the surface.
-                double lo = prevT, hi = t;
-                for (int k = 0; k < 5; k++) {
-                    double mid = (lo + hi) * 0.5;
-                    int mj = project(mid);
-                    if (mj >= 0 && Double.isFinite(dist[mj]) && distance2(mid) >= (double) dist[mj] * dist[mj]) { hi = mid; j = mj; } else lo = mid;
+        /** One thread's reflections. */
+        final class Tracer {
+            private final boolean recording;
+            /** Rows before this one are shaded. */
+            private int row;
+            /** Whether the current pixel traced a reflection, and whether one showed a pixel that {@link #REFLECTS}. */
+            boolean traced, waits;
+            /** The pixel of the last {@link #project}. */
+            private int px, py;
+
+            private Tracer(boolean recording) {
+                this.recording = recording;
+            }
+
+            void startPixel(int y) {
+                row = y;
+                traced = waits = false;
+            }
+
+            /** Returns how much of the reflection was found (0-1, fading towards the picture's edges) and its colour. */
+            double trace(double ox, double oy, double oz, double dx, double dy, double dz, double[] out) {
+                traced = true;
+                if (recording) {
+                    out[0] = out[1] = out[2] = 0;
+                    return 1;
                 }
-                out[0] = r[j]; out[1] = g[j]; out[2] = b[j];
-                // Fade out towards the edges of the picture, where the reflected object may be cut off.
-                int x = j % w, y = j / w;
-                double edge = Math.min(Math.min(x, w - 1 - x) / (w * 0.06), y / (h * 0.06));
-                return Math.clamp(edge, 0, 1);
+                // The ray relative to the camera and in clip space, where both are linear in t.
+                Matrix4d m = viewProjection;
+                qx = ox - cam.x; qy = oy - cam.y; qz = oz - cam.z;
+                this.dx = dx; this.dy = dy; this.dz = dz;
+                front = qx * fx + qy * fy + qz * fz; frontD = dx * fx + dy * fy + dz * fz;
+                clipX = m.m00() * ox + m.m10() * oy + m.m20() * oz + m.m30(); clipXD = m.m00() * dx + m.m10() * dy + m.m20() * dz;
+                clipY = m.m01() * ox + m.m11() * oy + m.m21() * oz + m.m31(); clipYD = m.m01() * dx + m.m11() * dy + m.m21() * dz;
+                clipW = m.m03() * ox + m.m13() * oy + m.m23() * oz + m.m33(); clipWD = m.m03() * dx + m.m13() * dy + m.m23() * dz;
+                double t = 0, dt = 0.35, prevT = 0;
+                for (int s = 0; s < STEPS; s++) {
+                    prevT = t;
+                    t += dt;
+                    dt *= 1.13;
+                    int j = project(t);
+                    if (j == -1) return 0;
+                    if (j == -2) continue;
+                    double rd2 = distance2(t);
+                    float near = nearest[Math.min(row - 1, py / TILE * TILE + TILE - 1) * tilesX + px / TILE];
+                    if (rd2 < (double) near * near) continue;
+                    double sd = dist[j];
+                    if (!Double.isFinite(sd)) continue;
+                    if (rd2 < sd * sd) continue;
+                    if (Math.sqrt(rd2) - sd > Math.max(1.5, sd * 0.04) + dt * 1.5) continue; // passed behind something
+                    // Narrow down where the ray meets the surface.
+                    double lo = prevT, hi = t;
+                    for (int k = 0; k < 5; k++) {
+                        double mid = (lo + hi) * 0.5;
+                        int mj = project(mid);
+                        if (mj >= 0 && Double.isFinite(dist[mj]) && distance2(mid) >= (double) dist[mj] * dist[mj]) { hi = mid; j = mj; } else lo = mid;
+                    }
+                    if (state[j] != 0) waits = true;
+                    out[0] = r[j]; out[1] = g[j]; out[2] = b[j];
+                    // Fade out towards the edges of the picture, where the reflected object may be cut off.
+                    int x = j % w, y = j / w;
+                    double edge = Math.min(Math.min(x, w - 1 - x) / (w * 0.06), y / (h * 0.06));
+                    return Math.clamp(edge, 0, 1);
+                }
+                return 0;
             }
-            return 0;
-        }
 
-        /** The ray of the current {@link #trace}, relative to the camera, along it and in clip space. */
-        private double qx, qy, qz, dx, dy, dz, front, frontD, clipX, clipXD, clipY, clipYD, clipW, clipWD;
+            /** The ray of the current {@link #trace}, relative to the camera, along it and in clip space. */
+            private double qx, qy, qz, dx, dy, dz, front, frontD, clipX, clipXD, clipY, clipYD, clipW, clipWD;
 
-        private double distance2(double t) {
-            double x = qx + dx * t, y = qy + dy * t, z = qz + dz * t;
-            return x * x + y * y + z * z;
-        }
+            private double distance2(double t) {
+                double x = qx + dx * t, y = qy + dy * t, z = qz + dz * t;
+                return x * x + y * y + z * z;
+            }
 
-        /**
-         * Pixel the point at t along the ray is drawn at, -1 when off screen or behind the camera, -2 when that pixel
-         * isn't shaded yet.
-         */
-        private int project(double t) {
-            if (front + frontD * t < 0.05) return -1;
-            double inv = 1 / (clipW + clipWD * t);
-            double x = (clipX + clipXD * t) * inv, y = (clipY + clipYD * t) * inv;
-            if (x < -1 || x >= 1 || y < -1 || y >= 1) return -1;
-            // Just below 1, x + 1 can round up to 2.
-            px = Math.min(w - 1, (int) ((x + 1) * 0.5 * w));
-            py = h - 1 - Math.min(h - 1, (int) ((y + 1) * 0.5 * h));
-            if (py >= row) return -2;
-            return py * w + px;
+            /**
+             * Pixel the point at t along the ray is drawn at, -1 when off screen or behind the camera, -2 when that
+             * pixel isn't shaded yet.
+             */
+            private int project(double t) {
+                if (front + frontD * t < 0.05) return -1;
+                double inv = 1 / (clipW + clipWD * t);
+                double x = (clipX + clipXD * t) * inv, y = (clipY + clipYD * t) * inv;
+                if (x < -1 || x >= 1 || y < -1 || y >= 1) return -1;
+                // Just below 1, x + 1 can round up to 2.
+                px = Math.min(w - 1, (int) ((x + 1) * 0.5 * w));
+                py = h - 1 - Math.min(h - 1, (int) ((y + 1) * 0.5 * h));
+                if (py >= row) return -2;
+                return py * w + px;
+            }
         }
     }
 
@@ -858,10 +946,9 @@ final class RealisticShader {
      * Which samples of each pixel's supersampled block show the background (nothing drawn): bit
      * {@code row * scale + column}, in the framebuffer's orientation, like {@link GBuffer#opaqueSample}.
      */
-    private static short[] backgroundSamples(double[] depth, int w, int h, int fbW, int scale) {
+    private static short[] backgroundSamples(float[] depth, int w, int h, int fbW, int scale) {
         short[] mask = new short[w * h];
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(h, () -> y -> {
             int fbY = (h - 1 - y) * scale;
             for (int x = 0; x < w; x++) {
                 int m = 0;
@@ -871,7 +958,7 @@ final class RealisticShader {
                 }
                 mask[y * w + x] = (short) m;
             }
-        }
+        });
         return mask;
     }
 
@@ -899,10 +986,24 @@ final class RealisticShader {
     }
 
     /**
+     * The view direction of each pixel, through the sample the G-buffer kept its opaque surface at (the centre one if
+     * there is none), in float precision. Worked out where it's needed instead of stored: three picture-sized arrays
+     * would take 100 MB at 4K.
+     */
+    record PixelRays(ViewRays rays, GBuffer gb, int w, int h, int fbW, int fbH) {
+        void at(int x, int y, double[] out) {
+            int i = y * w + x, scale = gb.scale;
+            int os = gb.hasOpaque(i) ? gb.opaqueSample(i) : gb.centre;
+            rays.through((x * scale + os % scale + 0.5) / fbW * 2 - 1, ((h - 1 - y) * scale + os / scale + 0.5) / fbH * 2 - 1, out);
+            out[0] = (float) out[0]; out[1] = (float) out[1]; out[2] = (float) out[2];
+        }
+    }
+
+    /**
      * Whether a point in the air is on a leaf block sticking out of its block ({@link BushyLeaves}): there's a leaf
      * block among all 26 neighbours, since the planes' corners cross block edges.
      */
-    private static boolean leavesAround(LightBlockers blockers, double x, double y, double z) {
+    private static boolean leavesAround(LightBlockers.View blockers, double x, double y, double z) {
         int bx = Mth.floor(x), by = Mth.floor(y), bz = Mth.floor(z);
         for (int dx = -1; dx <= 1; dx++) {
             for (int dy = -1; dy <= 1; dy++) {
@@ -952,7 +1053,7 @@ final class RealisticShader {
      * Fraction of light reaching a point (voxel walk; leaves let some light through). A point inside a leaf block
      * (an inner face, seen through the gaps of the leaves) gets the light through that block too.
      */
-    private static double transmittanceToLight(LightBlockers blockers, double ox, double oy, double oz,
+    private static double transmittanceToLight(LightBlockers.View blockers, double ox, double oy, double oz,
                                                double dx, double dy, double dz, int maxY) {
         int x = Mth.floor(ox), y = Mth.floor(oy), z = Mth.floor(oz);
         int stepX = dx > 0 ? 1 : -1, stepY = dy > 0 ? 1 : -1, stepZ = dz > 0 ? 1 : -1;
@@ -995,28 +1096,30 @@ final class RealisticShader {
      * there's no surface. Darkens canopy interiors, plants and the ground under trees, which Minecraft's corner
      * shading leaves alone.
      */
-    private static float[] ambientOcclusion(float[] dist, float[] vdx, float[] vdy, float[] vdz, GBuffer gb, byte[] mat,
+    private static Occlusion ambientOcclusion(float[] dist, PixelRays pixelRays, GBuffer gb, byte[] mat,
                                             int w, int h, double pixelAngle) {
         int f = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080)))), hw = (w + f - 1) / f, hh = (h + f - 1) / f, m = hw * hh;
         float[] hd = new float[m], px = new float[m], py = new float[m], pz = new float[m], nx = new float[m], ny = new float[m], nz = new float[m];
+        double[] ray = new double[3];
         for (int y = 0; y < hh; y++) {
             for (int x = 0; x < hw; x++) {
-                int j = y * hw + x, i = Math.min(h - 1, y * f) * w + Math.min(w - 1, x * f);
+                int pxX = Math.min(w - 1, x * f), pxY = Math.min(h - 1, y * f);
+                int j = y * hw + x, i = pxY * w + pxX;
                 float d = dist[i];
                 hd[j] = d;
                 if (!Float.isFinite(d)) continue;
-                px[j] = vdx[i] * d; py[j] = vdy[i] * d; pz[j] = vdz[i] * d;
+                pixelRays.at(pxX, pxY, ray);
+                px[j] = (float) (ray[0] * d); py[j] = (float) (ray[1] * d); pz[j] = (float) (ray[2] * d);
                 if (mat[i] == PLANT) { ny[j] = 1; continue; }
                 int np = gb.normal[i];
                 double sx = GBuffer.nx(np), sy = GBuffer.ny(np), sz = GBuffer.nz(np);
-                double flip = sx * vdx[i] + sy * vdy[i] + sz * vdz[i] > 0 ? -1 : 1;
+                double flip = sx * ray[0] + sy * ray[1] + sz * ray[2] > 0 ? -1 : 1;
                 nx[j] = (float) (sx * flip); ny[j] = (float) (sy * flip); nz[j] = (float) (sz * flip);
             }
         }
         float[] ao = new float[m];
         double r2 = AO_RADIUS * AO_RADIUS;
-        for (int y = 0; y < hh; y++) {
-            Throttle.checkpoint();
+        Parallel.rows(hh, () -> y -> {
             for (int x = 0; x < hw; x++) {
                 int j = y * hw + x;
                 if (!Float.isFinite(hd[j])) { ao[j] = 1; continue; }
@@ -1036,40 +1139,37 @@ final class RealisticShader {
                 }
                 ao[j] = (float) Math.max(0.4, 1 - 2.0 * sum / AO_SAMPLES);
             }
-        }
-        ao = softenShadows(ao, hd, hw, hh, 2);
-        // Back to full resolution, from the low-resolution neighbours at a similar distance.
-        float[] out = new float[w * h];
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                float d = dist[i];
-                if (!Float.isFinite(d)) { out[i] = 1; continue; }
-                double fx = Math.clamp(x / (double) f, 0, hw - 1), fy = Math.clamp(y / (double) f, 0, hh - 1);
-                int x0 = (int) fx, y0 = (int) fy;
-                // Open all around: the average is exactly 1.
-                boolean open = true;
-                for (int k = 0; k < 4 && open; k++) {
-                    int s = Math.min(hh - 1, y0 + (k >> 1)) * hw + Math.min(hw - 1, x0 + (k & 1));
-                    open = ao[s] == 1 || !Float.isFinite(hd[s]);
-                }
-                if (open) { out[i] = 1; continue; }
-                double sum = 0, wsum = 0, near = 1 / (0.03 * d + 0.05);
-                for (int k = 0; k < 4; k++) {
-                    int xx = Math.min(hw - 1, x0 + (k & 1)), yy = Math.min(hh - 1, y0 + (k >> 1));
-                    int s = yy * hw + xx;
-                    if (!Float.isFinite(hd[s])) continue;
-                    double rel = (hd[s] - d) * near;
-                    double wt = ((k & 1) == 1 ? fx - x0 : 1 - (fx - x0)) * ((k >> 1) == 1 ? fy - y0 : 1 - (fy - y0)) + 1e-3;
-                    wt *= EXP_NEG.at(rel * rel);
-                    sum += ao[s] * wt;
-                    wsum += wt;
-                }
-                out[i] = wsum > 1e-6 ? (float) (sum / wsum) : 1;
+        });
+        softenShadows(ao, hd, hw, hh, 2);
+        return new Occlusion(ao, hd, f, hw, hh);
+    }
+
+    /** The ambient occlusion at full resolution, from the low-resolution neighbours at a similar distance. */
+    private record Occlusion(float[] ao, float[] hd, int f, int hw, int hh) {
+        float at(int x, int y, float d) {
+            if (!Float.isFinite(d)) return 1;
+            double fx = Math.clamp(x / (double) f, 0, hw - 1), fy = Math.clamp(y / (double) f, 0, hh - 1);
+            int x0 = (int) fx, y0 = (int) fy;
+            // Open all around: the average is exactly 1.
+            boolean open = true;
+            for (int k = 0; k < 4 && open; k++) {
+                int s = Math.min(hh - 1, y0 + (k >> 1)) * hw + Math.min(hw - 1, x0 + (k & 1));
+                open = ao[s] == 1 || !Float.isFinite(hd[s]);
             }
+            if (open) return 1;
+            double sum = 0, wsum = 0, near = 1 / (0.03 * d + 0.05);
+            for (int k = 0; k < 4; k++) {
+                int xx = Math.min(hw - 1, x0 + (k & 1)), yy = Math.min(hh - 1, y0 + (k >> 1));
+                int s = yy * hw + xx;
+                if (!Float.isFinite(hd[s])) continue;
+                double rel = (hd[s] - d) * near;
+                double wt = ((k & 1) == 1 ? fx - x0 : 1 - (fx - x0)) * ((k >> 1) == 1 ? fy - y0 : 1 - (fy - y0)) + 1e-3;
+                wt *= EXP_NEG.at(rel * rel);
+                sum += ao[s] * wt;
+                wsum += wt;
+            }
+            return wsum > 1e-6 ? (float) (sum / wsum) : 1;
         }
-        return out;
     }
 
     /**
@@ -1082,8 +1182,8 @@ final class RealisticShader {
         for (int k = -r; k <= r; k++) tent[k + r] = 1 - Math.abs(k) / (r + 1.0);
         for (int pass = 0; pass < 2; pass++) {
             float[] src = pass == 0 ? shadow : tmp, dst = pass == 0 ? tmp : out;
-            for (int y = 0; y < h; y++) {
-                Throttle.checkpoint();
+            boolean across = pass == 0;
+            Parallel.rows(h, () -> y -> {
                 for (int x = 0; x < w; x++) {
                     int i = y * w + x;
                     float di = dist[i];
@@ -1092,13 +1192,13 @@ final class RealisticShader {
                     float v = src[i];
                     boolean same = v == 0 || v == 1;
                     for (int k = -r; k <= r && same; k++) {
-                        int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                        int xx = across ? x + k : x, yy = across ? y : y + k;
                         if (xx >= 0 && yy >= 0 && xx < w && yy < h) same = src[yy * w + xx] == v;
                     }
                     if (same) { dst[i] = v; continue; }
                     double sum = 0, wsum = 0, near = 1 / (0.03 * di + 0.05);
                     for (int k = -r; k <= r; k++) {
-                        int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                        int xx = across ? x + k : x, yy = across ? y : y + k;
                         if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
                         int j = yy * w + xx;
                         float dj = dist[j];
@@ -1110,7 +1210,7 @@ final class RealisticShader {
                     }
                     dst[i] = wsum > 0 ? (float) (sum / wsum) : src[i];
                 }
-            }
+            });
         }
         return out;
     }
@@ -1121,25 +1221,24 @@ final class RealisticShader {
         // Automatic exposure from log-average brightness (so the sun doesn't dominate). Metered mostly on the land
         // itself, before haze is added, like a photographer metering on the scene: the sky and a hazy horizon stay
         // bright instead of darkening everything. The sky still counts a little, so sunsets don't blow out.
-        double all = logAverage(r, g, b, null, null, 1e-5);
+        double all = logAverage(r, g, b, 1e-5);
         int surfaces = 0;
-        for (int i = 0; i < r.length; i += 7) if (surface[i]) surfaces++;
+        for (boolean on : surface) if (on) surfaces++;
         double avg = all;
-        if (surfaces > r.length / 7 / 10) {
-            double land = logAverage(null, null, null, meter, surface, 1e-5);
+        if (surfaces > r.length / METER_STEP / 10) {
+            double land = logAverage(meter, surface, 1e-5);
             // Very dark pockets (deep shade under trees) shouldn't push the exposure up much.
-            land = logAverage(null, null, null, meter, surface, land * 0.3);
+            land = logAverage(meter, surface, land * 0.3);
             avg = Math.exp(0.75 * Math.log(land) + 0.25 * Math.log(all));
         }
         // Adapt only partly to each scene, like the eye: a dark forest stays a little darker than an open field,
         // but nights and caves still get brightened enough to see (up to maxExposure).
-        double exposure = Math.clamp(0.10 / Math.pow(avg, 0.85) / Math.pow(0.05, 0.15), 0.45, st.maxExposure);
+        double metered = Math.clamp(0.10 / Math.pow(avg, 0.85) / Math.pow(0.05, 0.15), 0.45, st.maxExposure);
         // Highlight protection: keep the brightest tenth of the picture (often the sky at sunset) out of the range
-        // where the tone curve washes colours out to white.
+        // where the tone curve washes colours out to white, and small, very bright areas too, such as the ground
+        // around torches at night.
         double[] bright = percentiles(r, g, b, 0.9, 0.995);
-        exposure = Math.min(exposure, 0.8 / Math.max(bright[0], 1e-6));
-        // ...and for small, very bright areas, such as the ground around torches at night.
-        exposure = Math.min(exposure, 3.2 / Math.max(bright[1], 1e-6)) * st.exposure;
+        double exposure = Math.min(Math.min(metered, 0.8 / Math.max(bright[0], 1e-6)), 3.2 / Math.max(bright[1], 1e-6)) * st.exposure;
         // How much of a night scene this is, for night vision below.
         double night = smoothstep(3.5, 12, exposure);
         io.github.kunaigear.postcards.Postcards.LOGGER.debug("Realistic shader: average luminance {}, exposure {}",
@@ -1191,37 +1290,38 @@ final class RealisticShader {
         }
 
         double cx = w / 2.0, cy = h / 2.0, maxR = Math.sqrt(cx * cx + cy * cy);
-        double[] c = new double[3];
         AgX agx = new AgX(st.saturation, st.contrast);
         // Darkening by the squared distance from the centre (1 = a corner).
         Curve vignette = new Curve(4096, 1, d2 -> 1 - st.vignette * Math.pow(d2, 1.2));
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            for (int x = 0; x < w; x++) {
-                int i = y * w + x;
-                int bi = Math.min(bh - 1, y / q) * bw + Math.min(bw - 1, x / q);
-                c[0] = r[i] * exposure + br[bi] * st.bloom;
-                c[1] = g[i] * exposure + bgn[bi] * st.bloom;
-                c[2] = b[i] * exposure + bb[bi] * st.bloom;
-                if (st.clarity > 0) {
-                    double lum = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
-                    double f = CLARITY.at(Math.clamp((fastLog(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45) + 0.45);
-                    c[0] *= f; c[1] *= f; c[2] *= f;
+        Parallel.rows(h, () -> {
+            double[] c = new double[3];
+            return y -> {
+                for (int x = 0; x < w; x++) {
+                    int i = y * w + x;
+                    int bi = Math.min(bh - 1, y / q) * bw + Math.min(bw - 1, x / q);
+                    c[0] = r[i] * exposure + br[bi] * st.bloom;
+                    c[1] = g[i] * exposure + bgn[bi] * st.bloom;
+                    c[2] = b[i] * exposure + bb[bi] * st.bloom;
+                    if (st.clarity > 0) {
+                        double lum = 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
+                        double f = CLARITY.at(Math.clamp((fastLog(Math.max(lum, 1e-5)) - local[bi]) * st.clarity, -0.45, 0.45) + 0.45);
+                        c[0] *= f; c[1] *= f; c[2] *= f;
+                    }
+                    if (night > 0) {
+                        double lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                        double k = 0.6 * night * (1 - smoothstep(0.02, 0.3, lum));
+                        c[0] += (lum * 0.72 - c[0]) * k;
+                        c[1] += (lum * 0.92 - c[1]) * k;
+                        c[2] += (lum * 1.35 - c[2]) * k;
+                    }
+                    agx.apply(c);
+                    double dx = (x - cx) / maxR, dy = (y - cy) / maxR;
+                    double v = vignette.at(Math.min(1, dx * dx + dy * dy));
+                    // From here on r, g, b hold the finished picture (sRGB, 0-1).
+                    r[i] = (float) SRGB.at(c[0] * v); g[i] = (float) SRGB.at(c[1] * v); b[i] = (float) SRGB.at(c[2] * v);
                 }
-                if (night > 0) {
-                    double lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                    double k = 0.6 * night * (1 - smoothstep(0.02, 0.3, lum));
-                    c[0] += (lum * 0.72 - c[0]) * k;
-                    c[1] += (lum * 0.92 - c[1]) * k;
-                    c[2] += (lum * 1.35 - c[2]) * k;
-                }
-                agx.apply(c);
-                double dx = (x - cx) / maxR, dy = (y - cy) / maxR;
-                double v = vignette.at(Math.min(1, dx * dx + dy * dy));
-                // From here on r, g, b hold the finished picture (sRGB, 0-1).
-                r[i] = (float) SRGB.at(c[0] * v); g[i] = (float) SRGB.at(c[1] * v); b[i] = (float) SRGB.at(c[2] * v);
-            }
-        }
+            };
+        });
         sharpen(px, r, g, b, w, h, st.sharpness);
     }
 
@@ -1232,36 +1332,37 @@ final class RealisticShader {
      */
     private static void sharpen(int[] px, float[] r, float[] g, float[] b, int w, int h, double sharpness) {
         float[][] ch = {r, g, b};
-        float[] dither = new float[w], out = new float[w];
-        int[][] q = new int[3][w];
         float k = (float) (-0.2 * sharpness);
-        for (int y = 0; y < h; y++) {
-            Throttle.checkpoint();
-            int up = Math.max(0, y - 1) * w, down = Math.min(h - 1, y + 1) * w, row = y * w;
-            int hy = y * 668265263 + 7 * 1274126177;
-            for (int x = 0; x < w; x++) {
-                int hsh = x * 374761393 + hy;
-                hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
-                hsh ^= hsh >>> 16;
-                dither[x] = ((hsh & 0x7FFFFFFF) * (1f / 0x7FFFFFFF) - 0.5f) * (1f / 255);
-            }
-            for (int c = 0; c < 3; c++) {
-                float[] a = ch[c];
-                if (sharpness > 0 && w > 2) {
-                    for (int x = 1; x < w - 1; x++) {
-                        out[x] = cas(a[row + x], a[up + x], a[down + x], a[row + x + 1], a[row + x - 1], k);
-                    }
-                    out[0] = cas(a[row], a[up], a[down], a[row + 1], a[row], k);
-                    out[w - 1] = cas(a[row + w - 1], a[up + w - 1], a[down + w - 1], a[row + w - 1], a[row + w - 2], k);
-                } else {
-                    System.arraycopy(a, row, out, 0, w);
+        Parallel.rows(h, () -> {
+            float[] dither = new float[w], out = new float[w];
+            int[][] q = new int[3][w];
+            return y -> {
+                int up = Math.max(0, y - 1) * w, down = Math.min(h - 1, y + 1) * w, row = y * w;
+                int hy = y * 668265263 + 7 * 1274126177;
+                for (int x = 0; x < w; x++) {
+                    int hsh = x * 374761393 + hy;
+                    hsh = (hsh ^ (hsh >>> 13)) * 1103515245;
+                    hsh ^= hsh >>> 16;
+                    dither[x] = ((hsh & 0x7FFFFFFF) * (1f / 0x7FFFFFFF) - 0.5f) * (1f / 255);
                 }
-                int[] qc = q[c];
-                for (int x = 0; x < w; x++) qc[x] = (int) (Math.min(Math.max(out[x] + dither[x], 0f), 1f) * 255 + 0.5f);
-            }
-            int[] q0 = q[0], q1 = q[1], q2 = q[2];
-            for (int x = 0; x < w; x++) px[row + x] = 0xFF000000 | q0[x] << 16 | q1[x] << 8 | q2[x];
-        }
+                for (int c = 0; c < 3; c++) {
+                    float[] a = ch[c];
+                    if (sharpness > 0 && w > 2) {
+                        for (int x = 1; x < w - 1; x++) {
+                            out[x] = cas(a[row + x], a[up + x], a[down + x], a[row + x + 1], a[row + x - 1], k);
+                        }
+                        out[0] = cas(a[row], a[up], a[down], a[row + 1], a[row], k);
+                        out[w - 1] = cas(a[row + w - 1], a[up + w - 1], a[down + w - 1], a[row + w - 1], a[row + w - 2], k);
+                    } else {
+                        System.arraycopy(a, row, out, 0, w);
+                    }
+                    int[] qc = q[c];
+                    for (int x = 0; x < w; x++) qc[x] = (int) (Math.min(Math.max(out[x] + dither[x], 0f), 1f) * 255 + 0.5f);
+                }
+                int[] q0 = q[0], q1 = q[1], q2 = q[2];
+                for (int x = 0; x < w; x++) px[row + x] = 0xFF000000 | q0[x] << 16 | q1[x] << 8 | q2[x];
+            };
+        });
     }
 
     /** One channel of {@link #sharpen}: the pixel and its four neighbours; {@code k}: -0.2 x sharpness. */
@@ -1273,27 +1374,36 @@ final class RealisticShader {
         return (c + wt * (n + s + e + wv)) / (1 + 4 * wt);
     }
 
-    /** Luminance below which each given fraction of (every 7th) pixel lies; the sun's disc is ignored. */
+    /** Luminance below which each given fraction of (every METER_STEP-th) pixel lies; the sun's disc is ignored. */
     private static double[] percentiles(float[] r, float[] g, float[] b, double... fractions) {
-        int m = (r.length + 6) / 7;
+        int m = (r.length + METER_STEP - 1) / METER_STEP;
         double[] lum = new double[m];
         int k = 0;
-        for (int i = 0; i < r.length; i += 7) lum[k++] = Math.min(0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i], 20);
+        for (int i = 0; i < r.length; i += METER_STEP) lum[k++] = Math.min(0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i], 20);
         java.util.Arrays.sort(lum, 0, k);
         double[] out = new double[fractions.length];
         for (int j = 0; j < fractions.length; j++) out[j] = lum[Math.min(k - 1, (int) (k * fractions[j]))];
         return out;
     }
 
-    /** Log-average luminance of every 7th pixel (of {@code lum} where given, else of r, g, b), optionally masked. */
-    private static double logAverage(float[] r, float[] g, float[] b, float[] lum, boolean[] mask, double floor) {
-        int n = lum != null ? lum.length : r.length;
+    /** Log-average luminance of every METER_STEP-th pixel. */
+    private static double logAverage(float[] r, float[] g, float[] b, double floor) {
         double sum = 0;
         int count = 0;
-        for (int i = 0; i < n; i += 7) {
-            if (mask != null && !mask[i]) continue;
-            double l = lum != null ? lum[i] : 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i];
-            sum += Math.log(Math.clamp(l, floor, 8));
+        for (int i = 0; i < r.length; i += METER_STEP) {
+            sum += Math.log(Math.clamp(0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i], floor, 8));
+            count++;
+        }
+        return Math.exp(sum / Math.max(1, count));
+    }
+
+    /** Log-average of the luminances where {@code mask} is set. */
+    private static double logAverage(float[] lum, boolean[] mask, double floor) {
+        double sum = 0;
+        int count = 0;
+        for (int i = 0; i < lum.length; i++) {
+            if (!mask[i]) continue;
+            sum += Math.log(Math.clamp(lum[i], floor, 8));
             count++;
         }
         return Math.exp(sum / Math.max(1, count));
@@ -1411,7 +1521,7 @@ final class RealisticShader {
     }
 
     /** Sky radiance for a view direction: atmosphere, sun and moon discs, stars and clouds. */
-    static final class Sky {
+    static final class Sky implements Cloneable {
         private final Atmosphere atm;
         private final Vector3d cam;
         private final double coverage, starBrightness, overcast, windX, windZ;
@@ -1478,32 +1588,52 @@ final class RealisticShader {
             }
         }
 
-        private final double[] cl = new double[4];
+        private double[] cl = new double[4];
+
+        /** The same sky for another thread: it shares the clouds worked out so far, with scratch space of its own. */
+        Sky fork() {
+            try {
+                Sky s = (Sky) clone();
+                s.cl = new double[4];
+                s.corner = new double[4];
+                s.shadowKey = Long.MIN_VALUE;
+                s.shadowTile = null;
+                return s;
+            } catch (CloneNotSupportedException e) {
+                throw new AssertionError(e);
+            }
+        }
+
         /**
          * Clouds by direction for reflections, in cells of {@link #REFLECTION_CELL} by azimuth and elevation, each
          * worked out the first time a reflection needs it (NaN until then). Waves blur reflections, so they don't
-         * need clouds for every pixel. One row of azimuths per elevation, made as needed.
+         * need clouds for every pixel. One row of azimuths per elevation, made as needed. A cell's first value is
+         * written last, with release semantics, so another thread that sees it also sees the rest.
          */
         private static final double REFLECTION_CELL = Math.toRadians(0.15);
         private static final int REFLECTION_AZ = (int) Math.ceil(2 * Math.PI / REFLECTION_CELL);
-        private final float[][] reflected = new float[(int) Math.ceil(Math.PI / 2 / REFLECTION_CELL) + 2][];
-        private final double[] corner = new double[4];
+        private static final java.lang.invoke.VarHandle FLOATS = java.lang.invoke.MethodHandles.arrayElementVarHandle(float[].class);
+        private final java.util.concurrent.atomic.AtomicReferenceArray<float[]> reflected =
+                new java.util.concurrent.atomic.AtomicReferenceArray<>((int) Math.ceil(Math.PI / 2 / REFLECTION_CELL) + 2);
+        private double[] corner = new double[4];
 
         private void reflectedClouds(double dx, double dy, double dz, double[] out) {
             // Azimuth from -pi to pi, like atan2(dz, dx), and elevation.
             double dh = Math.sqrt(dx * dx + dz * dz), az = dh > 0 ? Atmosphere.acos(Math.clamp(dx / dh, -1, 1)) : 0;
             double fa = ((dz < 0 ? -az : az) + Math.PI) / REFLECTION_CELL, fe = (Math.PI / 2 - Atmosphere.acos(Math.min(1, dy))) / REFLECTION_CELL;
-            int a0 = (int) fa, e0 = Math.min((int) fe, reflected.length - 2);
+            int a0 = (int) fa, e0 = Math.min((int) fe, reflected.length() - 2);
             double ta = fa - a0, te = fe - e0;
             out[0] = out[1] = out[2] = out[3] = 0;
             for (int j = 0; j < 4; j++) {
                 int a = (a0 + (j & 1)) % REFLECTION_AZ, e = e0 + (j >> 1);
-                float[] row = reflected[e];
+                float[] row = reflected.get(e);
                 if (row == null) {
-                    row = reflected[e] = new float[REFLECTION_AZ * 4];
-                    java.util.Arrays.fill(row, Float.NaN);
+                    float[] fresh = new float[REFLECTION_AZ * 4];
+                    java.util.Arrays.fill(fresh, Float.NaN);
+                    row = reflected.compareAndExchange(e, null, fresh);
+                    if (row == null) row = fresh;
                 }
-                if (Float.isNaN(row[a * 4])) {
+                if (Float.isNaN((float) FLOATS.getAcquire(row, a * 4))) {
                     double el = e * REFLECTION_CELL, ca = a * REFLECTION_CELL - Math.PI, ry = Math.sin(el);
                     if (ry > 0.005) {
                         cloud(Math.cos(el) * Math.cos(ca), ry, Math.cos(el) * Math.sin(ca), CLOUD_STEPS, 0.5, corner);
@@ -1511,7 +1641,8 @@ final class RealisticShader {
                         corner[0] = corner[1] = corner[2] = 0;
                         corner[3] = 1;
                     }
-                    for (int k = 0; k < 4; k++) row[a * 4 + k] = (float) corner[k];
+                    for (int k = 1; k < 4; k++) row[a * 4 + k] = (float) corner[k];
+                    FLOATS.setRelease(row, a * 4, (float) corner[0]);
                 }
                 double wt = ((j & 1) == 0 ? 1 - ta : ta) * ((j >> 1) == 0 ? 1 - te : te);
                 for (int k = 0; k < 4; k++) out[k] += row[a * 4 + k] * wt;
@@ -1529,18 +1660,20 @@ final class RealisticShader {
         void prepareHaze(ViewRays rays, int w, int h) {
             hazeW = w / HAZE_CELL + 2;
             int rows = h / HAZE_CELL + 2;
-            hazeLight = new float[hazeW * rows * 3];
-            double[] d = new double[3], c = new double[3];
-            for (int gy = 0; gy < rows; gy++) {
-                Throttle.checkpoint();
-                for (int gx = 0; gx < hazeW; gx++) {
-                    rays.through((gx * HAZE_CELL + 0.5) / w * 2 - 1, 1 - (gy * HAZE_CELL + 0.5) / h * 2, d);
-                    double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
-                    radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, c);
-                    int o = (gy * hazeW + gx) * 3;
-                    hazeLight[o] = (float) c[0]; hazeLight[o + 1] = (float) c[1]; hazeLight[o + 2] = (float) c[2];
-                }
-            }
+            float[] hazeLight = this.hazeLight = new float[hazeW * rows * 3];
+            int hazeW = this.hazeW;
+            Parallel.rows(rows, () -> {
+                double[] d = new double[3], c = new double[3];
+                return gy -> {
+                    for (int gx = 0; gx < hazeW; gx++) {
+                        rays.through((gx * HAZE_CELL + 0.5) / w * 2 - 1, 1 - (gy * HAZE_CELL + 0.5) / h * 2, d);
+                        double hy = Math.max(d[1], Atmosphere.HAZE_ELEVATION), hl = Math.sqrt(1 - hy * hy), dh = Math.sqrt(d[0] * d[0] + d[2] * d[2]);
+                        radiance(dh > 1e-6 ? d[0] / dh * hl : hl, hy, dh > 1e-6 ? d[2] / dh * hl : 0, false, c);
+                        int o = (gy * hazeW + gx) * 3;
+                        hazeLight[o] = (float) c[0]; hazeLight[o + 1] = (float) c[1]; hazeLight[o + 2] = (float) c[2];
+                    }
+                };
+            });
         }
 
         /** The haze's light in front of pixel (x, y). */
@@ -1605,30 +1738,32 @@ final class RealisticShader {
             int cell = cloudCell = Math.max(2, (int) Math.round(2 * Math.sqrt(w * (double) h / (1920 * 1080))));
             cloudW = (w + cell - 1) / cell; cloudH = (h + cell - 1) / cell;
             float[] c = new float[cloudW * cloudH * 4];
-            double[] d = new double[3];
-            for (int y = 0; y < cloudH; y++) {
-                Throttle.checkpoint();
-                for (int x = 0; x < cloudW; x++) {
-                    int o = (y * cloudW + x) * 4;
-                    // Not needed where the cell's pixels are all solid terrain, closer than where it fades into the sky.
-                    boolean needed = false;
-                    for (int j = 0; j < cell && !needed; j++) {
-                        for (int i = 0; i < cell && !needed; i++) {
-                            int p = Math.min(h - 1, y * cell + j) * w + Math.min(w - 1, x * cell + i);
-                            needed = !(dist[p] < fadeStart) || bgMask[p] != 0;
+            int cloudW = this.cloudW;
+            Parallel.rows(cloudH, () -> {
+                double[] d = new double[3], cl = new double[4];
+                return y -> {
+                    for (int x = 0; x < cloudW; x++) {
+                        int o = (y * cloudW + x) * 4;
+                        // Not needed where the cell's pixels are all solid terrain, closer than where it fades into the sky.
+                        boolean needed = false;
+                        for (int j = 0; j < cell && !needed; j++) {
+                            for (int i = 0; i < cell && !needed; i++) {
+                                int p = Math.min(h - 1, y * cell + j) * w + Math.min(w - 1, x * cell + i);
+                                needed = !(dist[p] < fadeStart) || bgMask[p] != 0;
+                            }
                         }
+                        if (!needed) { c[o + 3] = -1; continue; }
+                        double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
+                        rays.through(ndcX, ndcY, d);
+                        double dx = d[0], dy = d[1], dz = d[2];
+                        if (dy <= 0.005) { c[o + 3] = 1; continue; }
+                        // Interleaved gradient noise: a dither that blurs out evenly.
+                        double ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
+                        cloud(dx, dy, dz, CLOUD_STEPS, ign, cl);
+                        c[o] = (float) cl[0]; c[o + 1] = (float) cl[1]; c[o + 2] = (float) cl[2]; c[o + 3] = (float) cl[3];
                     }
-                    if (!needed) { c[o + 3] = -1; continue; }
-                    double ndcX = (x * cell + cell / 2.0) / w * 2 - 1, ndcY = 1 - (y * cell + cell / 2.0) / h * 2;
-                    rays.through(ndcX, ndcY, d);
-                    double dx = d[0], dy = d[1], dz = d[2];
-                    if (dy <= 0.005) { c[o + 3] = 1; continue; }
-                    // Interleaved gradient noise: a dither that blurs out evenly.
-                    double ign = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
-                    cloud(dx, dy, dz, CLOUD_STEPS, ign, cl);
-                    c[o] = (float) cl[0]; c[o + 1] = (float) cl[1]; c[o + 2] = (float) cl[2]; c[o + 3] = (float) cl[3];
-                }
-            }
+                };
+            });
             cloudLight = blurClouds(c, cloudW, cloudH);
         }
 
@@ -1762,7 +1897,8 @@ final class RealisticShader {
 
         /**
          * {@link #cloudCover} for cloud shadows, interpolated from cells of SHADOW_CELL blocks: the shadows are soft,
-         * and the clouds' smallest features are about 90 blocks across. In tiles of SHADOW_TILE cells, made as needed.
+         * and the clouds' smallest features are about 90 blocks across. In tiles of SHADOW_TILE cells, made as needed
+         * and shared by the forks (guarded by the map).
          */
         private static final int SHADOW_CELL = 4, SHADOW_TILE = 64;
         private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<float[]> shadowTiles = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -1775,19 +1911,26 @@ final class RealisticShader {
             int tileX = Math.floorDiv(cx, SHADOW_TILE), tileZ = Math.floorDiv(cz, SHADOW_TILE);
             long key = (long) tileX << 32 | (tileZ & 0xFFFFFFFFL);
             if (key != shadowKey) {
-                shadowTile = shadowTiles.get(key);
-                if (shadowTile == null) {
+                float[] tile;
+                synchronized (shadowTiles) {
+                    tile = shadowTiles.get(key);
+                }
+                if (tile == null) {
                     // One more row and column than cells, for the corners on the far edges.
                     int n = SHADOW_TILE + 1;
-                    shadowTile = new float[n * n];
+                    tile = new float[n * n];
                     for (int j = 0; j < n; j++) {
                         for (int i = 0; i < n; i++) {
-                            shadowTile[j * n + i] = (float) cloudCover((double) (tileX * SHADOW_TILE + i) * SHADOW_CELL,
+                            tile[j * n + i] = (float) cloudCover((double) (tileX * SHADOW_TILE + i) * SHADOW_CELL,
                                     (double) (tileZ * SHADOW_TILE + j) * SHADOW_CELL);
                         }
                     }
-                    shadowTiles.put(key, shadowTile);
+                    synchronized (shadowTiles) {
+                        float[] had = shadowTiles.putIfAbsent(key, tile);
+                        if (had != null) tile = had;
+                    }
                 }
+                shadowTile = tile;
                 shadowKey = key;
             }
             int n = SHADOW_TILE + 1, o = (cz - tileZ * SHADOW_TILE) * n + cx - tileX * SHADOW_TILE;

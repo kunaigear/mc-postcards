@@ -58,6 +58,12 @@ final class LodBlocks {
 
     static Baked get(BlockState state, BlockGetter getter) {
         Baked b = CACHE.get(state);
+        return b != null ? b : bakeOnce(state, getter);
+    }
+
+    /** One at a time: model lookups aren't thread-safe, and the shading threads share the distant terrain's getter. */
+    private static synchronized Baked bakeOnce(BlockState state, BlockGetter getter) {
+        Baked b = CACHE.get(state);
         if (b == null) {
             b = bake(state, getter);
             CACHE.put(state, b);

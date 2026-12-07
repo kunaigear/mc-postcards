@@ -27,7 +27,7 @@ public final class CommandCulling {
     private static final int TILE_SHIFT = 4, TILE = 1 << TILE_SHIFT;
     private static final Matrix4d MVP = new Matrix4d();
 
-    private static double[] depth = new double[0];
+    private static float[] depth = new float[0];
     private static int width, height, tilesX;
     private static double[] farthest = new double[0];
     private static boolean[] drawnSince = new boolean[0];
@@ -52,7 +52,7 @@ public final class CommandCulling {
 
     /** After drawing the frame, also when it failed. Lets go of the depth buffer, which the next render doesn't need. */
     public static void end() {
-        depth = new double[0];
+        depth = new float[0];
     }
 
     /** A fragment was drawn at framebuffer column x and row y, so the depth there may have changed. */
@@ -108,8 +108,12 @@ public final class CommandCulling {
         return !anyNear && behindDrawn(minX - 1, minY - 1, maxX + 1, maxY + 1, minZ - DEPTH_MARGIN * (1 + Math.abs(minZ)));
     }
 
-    /** Whether every sample in the screen rectangle already holds something nearer than {@code z}. */
-    private static boolean behindDrawn(double minX, double minY, double maxX, double maxY, double z) {
+    /**
+     * Whether every sample in the screen rectangle already holds something nearer than {@code z}. As the rasterizer
+     * compares, in floats: a surface in the same plane as what's drawn there ties, and still passes.
+     */
+    private static boolean behindDrawn(double minX, double minY, double maxX, double maxY, double zExact) {
+        float z = (float) zExact;
         int x0 = Math.max(0, (int) Math.floor(minX)) >> TILE_SHIFT, y0 = Math.max(0, (int) Math.floor(minY)) >> TILE_SHIFT;
         int x1 = Math.min(width - 1, (int) Math.ceil(maxX)) >> TILE_SHIFT, y1 = Math.min(height - 1, (int) Math.ceil(maxY)) >> TILE_SHIFT;
         for (int ty = y0; ty <= y1; ty++) {

@@ -23,8 +23,10 @@ queue is done.
 
 ## Staying out of the way
 
-- **CPU budget:** the render thread uses at most `renderCpuShare` of one core (default 25%). It works in slices of a
-  few milliseconds and sleeps in between, while building geometry, drawing and shading.
+- **CPU budget:** a render uses at most `renderCpuShare` cores' worth of CPU (default 0.25, a quarter of one core).
+  It works in slices of a few milliseconds and sleeps in between, while building geometry, drawing and shading.
+  Above 1, the shaders split their work across that many threads, rounded up and at most the host's cores, and the
+  share is divided between them. Building geometry and drawing stay on one thread.
 - **Backing off:** if a server tick takes longer than 25 ms, or starts more than 30 ms late (for example because of
   garbage collection or world generation), the render and the chunk loader pause for a second.
 - **Gradual chunk loading:** new chunk requests are only made while the server keeps up. A saved chunk arrives within
@@ -36,7 +38,7 @@ queue is done.
 ### Nobody online
 
 The CPU budget and backing off are there to protect players. While nobody is online, building geometry, drawing
-and shading use a full core and don't pause for slow ticks. Loading chunks and reading distant terrain still back off
+and shading don't sleep or pause for slow ticks, and the shaders split their work across every core. Loading chunks and reading distant terrain still back off
 as usual: they share the server's chunk loading and disk access, so pushing harder while it's behind doesn't make
 them finish sooner. The check runs every tick, so a player who joins mid-render gets the throttled render within a
 tick.
@@ -139,9 +141,11 @@ two rounds each: one at the default 1920×1080, two at 4K with `-PbenchWidth=384
 
 - All twelve renders took 536–543 s at 4K against 289 s at 1080p, and 120 s of render-thread CPU against 57 s.
   Drawing went from 67 s to 167–169 s and shading from 66 s to 206–208 s.
-- **Memory:** at 1080p the heap peaked at 1.6 GB. At 4K it peaked at 2.6 GB of the 3 GB in one run. In the other it
-  filled the 3 GB and the garbage collector ran out of room to move objects, with one full collection of 0.43 s and
-  a worst second of 17 TPS. Give a server that renders 4K with the realistic shader at least 4 GB of heap.
+- **Memory:** a render holds the most while it draws the frame. In later runs on 4 cores, with a full collection every
+  2 s to see what was still in use, the benchmark server held at most 550 MB with the realistic shader at 1080p and
+  870 MB at 4K, against 160 MB idle. Without a shader it was 420 MB and 640 MB. At 4K the six renders ran in a 1.5 GB
+  heap without a full collection, and the longest pause during a render was 62 ms. In 1.25 GB they needed two, of up
+  to 0.21 s. Give a server that renders 4K at least 1.5 GB of heap.
 - **Picture size:** a 4K JPEG was 2–3.8 MB, against 0.5–1.1 MB at 1080p, well within Discord's 10 MB limit.
 
 8K is for big servers. Measured on an earlier build, which drew and shaded about a tenth slower at 4K than this one:
