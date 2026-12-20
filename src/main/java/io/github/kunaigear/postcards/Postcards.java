@@ -46,6 +46,8 @@ public final class Postcards {
     /** After the server struggled, background work stays paused this long. */
     private static final long BUSY_COOLDOWN_NANOS = 1_000_000_000;
     private static final long MEGABYTE = 1024 * 1024;
+    /** A random offset keeps the server awake only if it has been empty this long; recent play moved the in-game time itself. */
+    private static final long EMPTY_NANOS = TimeUnit.HOURS.toNanos(1);
 
     private final Path dir;
     private final TicketType ticketType;
@@ -54,6 +56,9 @@ public final class Postcards {
     private final DailyScheduler scheduler;
     private @Nullable RenderQueue queue;
     private @Nullable ScheduledExecutorService clock;
+    private boolean inOffset;
+    /** Starts an hour ago, so a server nobody has joined since it started counts as empty for long enough. */
+    private long lastPlayerNanos = System.nanoTime() - EMPTY_NANOS;
 
     public static Postcards get() {
         return instance;
@@ -125,6 +130,7 @@ public final class Postcards {
     }
 
     public void tickEnded(MinecraftServer server) {
+        if (server.getPlayerCount() > 0) lastPlayerNanos = System.nanoTime();
         fullSpeed = config.fullSpeedWhenEmpty && server.getPlayerCount() == 0;
         if (queue != null) queue.tick(server);
         long end = System.nanoTime();
@@ -134,6 +140,7 @@ public final class Postcards {
     }
 
     private void checkSchedule(MinecraftServer server) {
+        inOffset = scheduler.inOffset(config);
         if (queue == null || !scheduler.poll(config)) return;
         List<String> started = runCameras(cameras.all(), dailyCallback(server));
         scheduler.startRun(started);
@@ -177,9 +184,13 @@ public final class Postcards {
                 : "Today's picture from your camera '" + cam.name + "' was posted.").withStyle(ChatFormatting.GREEN));
     }
 
-    /** True while renders are queued; keeps an empty server from pausing. */
-    public boolean isBusy() {
-        return queue != null && queue.size() > 0;
+    /**
+     * Keeps an empty server from pausing while renders are queued, and during a run's random offset if nobody has
+     * played for an hour: the in-game time stands still on a paused server, so the offset wouldn't change the time
+     * of day in the pictures.
+     */
+    public boolean keepsAwake() {
+        return inOffset && System.nanoTime() - lastPlayerNanos >= EMPTY_NANOS || queue != null && queue.size() > 0;
     }
 
     /** Queues every camera. Returns how many were queued. */
