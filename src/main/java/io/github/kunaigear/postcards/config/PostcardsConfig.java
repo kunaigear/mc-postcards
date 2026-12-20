@@ -36,7 +36,8 @@ public final class PostcardsConfig {
     public boolean catchUpMissedRuns = true;
     /**
      * Start each run at a random time up to 20 minutes after the scheduled one. A Minecraft day lasts 20 minutes,
-     * so the pictures show every time of day equally often instead of the same one every day.
+     * so the pictures show every time of day equally often instead of the same one every day. A server that
+     * has been empty for an hour is kept from pausing in between, because the in-game time would stand still.
      */
     public boolean randomScheduleOffset = false;
 

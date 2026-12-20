@@ -69,8 +69,8 @@ public final class PostcardsPlugin extends JavaPlugin implements Listener {
                 LodCache.retain(level.dimension(), new ChunkPos(chunk.getX(), chunk.getZ()));
             }
         }
-        // An empty server stops ticking, and chunks don't load while it's paused. The scheduler still runs then.
-        getServer().getScheduler().runTaskTimer(this, () -> getServer().allowPausing(this, !mod.isBusy()), 20, 20);
+        // An empty server pauses: chunks don't load and the in-game time stands still. The scheduler still runs then.
+        getServer().getScheduler().runTaskTimer(this, () -> getServer().allowPausing(this, !mod.keepsAwake()), 20, 20);
     }
 
     @Override

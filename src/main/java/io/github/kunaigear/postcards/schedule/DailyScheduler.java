@@ -89,6 +89,19 @@ public final class DailyScheduler {
         return next;
     }
 
+    /** True between a slot's scheduled time and its randomly delayed start. */
+    public boolean inOffset(PostcardsConfig cfg) {
+        ZonedDateTime now = ZonedDateTime.now(cfg.zone());
+        for (int day = 0; day <= 1; day++) {
+            LocalDate date = now.toLocalDate().minusDays(day);
+            for (LocalTime t : cfg.times()) {
+                ZonedDateTime slot = date.atTime(t).atZone(cfg.zone());
+                if (!slot.isAfter(now) && start(cfg, slot).isAfter(now) && !done(cfg, slot)) return true;
+            }
+        }
+        return false;
+    }
+
     /** The slot whose run started most recently by {@code now}. */
     private static @Nullable ZonedDateTime mostRecentSlot(PostcardsConfig cfg, ZonedDateTime now) {
         ZonedDateTime recent = null;

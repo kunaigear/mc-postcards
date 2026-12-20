@@ -21,6 +21,13 @@ A dedicated server stops ticking after it's been empty for a while (`pause-when-
 on a wall-clock timer, so it still fires on an empty, paused server, and the mod keeps the server awake until the
 queue is done.
 
+The in-game time also stands still on a paused server. If nobody plays, it only moves on by the length of each run,
+so a daily run that takes a minute shows about eight nights in a row. With `randomScheduleOffset`, the mod keeps
+the server awake from the scheduled time until the run starts, up to 20 minutes, so the time of day changes by that
+much too. It does so only if the last player left at least an hour ago or nobody has joined since the server
+started. Otherwise the server pauses as usual, since the players' own time online has already moved the time of
+day.
+
 ## Staying out of the way
 
 - **CPU budget:** a render uses at most its share of the CPU, in cores. The share starts at `renderCpuShare`
